@@ -166,7 +166,8 @@
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.6.0/lib/three-vrm.module.min.js"
 } }
 </script>
 </head>
@@ -217,12 +218,29 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// Real-world assets (CC0, served with CORS so the page also works when opened from disk).
+// Each one is optional: until it arrives, or if it fails, the scene keeps its flat-colour stand-in.
+const PH_TEX = 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/';
+const HDRI_URL = 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/studio_small_09_1k.hdr';
+const ANIME_URL = 'https://cdn.jsdelivr.net/gh/vrm-c/vrm-specification@94e82dd346fa6cf0337c4421728640e5252dd38e/samples/VRM1_Constraint_Twist_Sample/vrm/VRM1_Constraint_Twist_Sample.vrm';
+const ANIME_MALE_URL = 'https://cdn.jsdelivr.net/gh/vrm-c/vrm-specification@94e82dd346fa6cf0337c4421728640e5252dd38e/samples/Seed-san/vrm/Seed-san.vrm';
 
 /* ---------------------------------------------------------------- basics */
 const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const ZERO = V(0, 0, 0);
 function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
 const rand = mulberry32(2026);
+const vrand = mulberry32(7);   // cosmetic noise only, so the layout seeded by `rand` stays the same
 
 // Palette from the Canva board
 const PAL = {
@@ -239,18 +257,39 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMapping = THREE.NeutralToneMapping;   // keeps the board's neon palette true while rolling off highlights
+renderer.toneMappingExposure = 1.0;
 host.appendChild(renderer.domElement);
+// High quality (ambient occlusion + bloom) on desktop; phones and tablets render directly. Force with #hq or #lq.
+const qp = new URLSearchParams(location.hash.slice(1));
+const HQ = qp.has('hq') || (!qp.has('lq') && !matchMedia('(hover: none), (max-width: 900px)').matches);
 
 const labelRenderer = new CSS2DRenderer();
 labelRenderer.domElement.className = 'labels';
 host.appendChild(labelRenderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color('#14172a');
+function backdrop(inner, outer) {
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const x = c.getContext('2d');
+  const g = x.createRadialGradient(256, 200, 20, 256, 256, 400);
+  g.addColorStop(0, inner); g.addColorStop(1, outer);
+  x.fillStyle = g; x.fillRect(0, 0, 512, 512);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const BACKDROP = { normal: backdrop('#2a2f4a', '#0a0c16'), party: backdrop('#150f24', '#030306') };
+scene.background = BACKDROP.normal;
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.environmentIntensity = 0.7;
+// Swap the synthetic room for a real photographed studio: tinsel, mirrors and disco balls then reflect real softboxes.
+new RGBELoader().load(HDRI_URL, hdr => {
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = pmrem.fromEquirectangular(hdr).texture;
+  hdr.dispose();
+}, undefined, () => {});
+const LIGHT = { hemi: 0.35, sun: 1.9, env: 0.75 };
+scene.environmentIntensity = LIGHT.env;
 
 const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.05, 100);
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -260,9 +299,9 @@ controls.minDistance = 0.4;
 controls.maxDistance = 60;
 controls.autoRotateSpeed = 0.8;
 
-const hemi = new THREE.HemisphereLight(0xe6ebff, 0x3a2a20, 0.7);
+const hemi = new THREE.HemisphereLight(0xe6ebff, 0x3a2a20, LIGHT.hemi);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+const sun = new THREE.DirectionalLight(0xfff4e6, LIGHT.sun);
 sun.position.set(3, 7, 7);
 sun.target.position.set(0, 1, 1.5);
 sun.castShadow = true;
@@ -280,7 +319,79 @@ function mat(color, o = {}) {
   if (!_mats.has(k)) _mats.set(k, new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0, ...o }));
   return _mats.get(k);
 }
-const mirrorMat = new THREE.MeshStandardMaterial({ color: '#f2f5fa', metalness: 0.85, roughness: 0.3, envMapIntensity: 1.6 });
+/* ---------------------------------------------------------------- real surfaces */
+// Photo-scanned PBR textures from Poly Haven. Maps are attached only once they have loaded, so nothing flashes black.
+const texLoader = new THREE.TextureLoader();
+const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+const _phTex = new Map();
+function phTex(name, map) {
+  const k = name + '/' + map;
+  if (!_phTex.has(k)) _phTex.set(k, texLoader.loadAsync(`${PH_TEX}${name}/${name}_${map}_1k.jpg`).then(t => {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = maxAniso;
+    if (map === 'diff') t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }));
+  return _phTex.get(k);
+}
+function surface(name, { tint = '#ffffff', fallback = tint, roughness = 1, normalScale = 1, rough = true, ...o } = {}) {
+  const m = new THREE.MeshStandardMaterial({ color: fallback, roughness: 0.9, ...o });
+  Promise.all([phTex(name, 'diff'), phTex(name, 'nor_gl'), rough ? phTex(name, 'rough') : null]).then(([d, n, r]) => {
+    m.map = d; m.normalMap = n; m.normalScale.set(normalScale, normalScale);
+    if (r) m.roughnessMap = r;
+    m.roughness = roughness; m.color.set(tint); m.needsUpdate = true;
+  }).catch(() => {});
+  return m;
+}
+// Scale a geometry's 0..1 UVs so a texture tiles once per `tile` metres (sx, sy = surface size in metres).
+function tileUV(geo, sx, sy, tile) {
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * sx / tile, uv.getY(i) * sy / tile);
+  return geo;
+}
+const SURF = {
+  floor:     () => surface('wood_floor', { tint: '#86705f', fallback: '#4a3426', roughness: 0.85 }),
+  greyWall:  () => surface('painted_plaster_wall', { tint: '#a3a7ae', fallback: '#8b8f96', rough: false, roughness: 0.95, normalScale: 0.8 }),
+  creamWall: () => surface('beige_wall_001', { tint: '#f4ece0', fallback: '#d9cdbb', rough: false, roughness: 0.92 }),
+  wainscot:  () => surface('oak_veneer_01', { tint: '#9a7052', fallback: '#6e4a30', roughness: 0.75 }),
+};
+const FLOOR_TILE = 2.4, WALL_TILE = 2.6, WOOD_TILE = 1.4;
+
+// Printed foam-board look for pixel elements: each cell gets a soft bevel so it reads as a printed pixel, not a cube.
+const bevelTex = (() => {
+  const S = 64, e = 7, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d'), img = x.createImageData(S, S);
+  for (let py = 0; py < S; py++) for (let px = 0; px < S; px++) {
+    let nx = 0, ny = 0;
+    if (px < e) nx = -(e - px) / e; else if (px >= S - e) nx = (px - (S - e - 1)) / e;
+    if (py < e) ny = (e - py) / e; else if (py >= S - e) ny = -(py - (S - e - 1)) / e;
+    nx *= 0.55; ny *= 0.55;
+    const nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny)), i = (py * S + px) * 4;
+    img.data[i] = (nx * 0.5 + 0.5) * 255; img.data[i + 1] = (ny * 0.5 + 0.5) * 255; img.data[i + 2] = (nz * 0.5 + 0.5) * 255; img.data[i + 3] = 255;
+  }
+  x.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.anisotropy = maxAniso;
+  return t;
+})();
+const _print = new Map();
+function printMat(color) {
+  if (!_print.has(color)) _print.set(color, new THREE.MeshStandardMaterial({ color, roughness: 0.42, normalMap: bevelTex, normalScale: new THREE.Vector2(0.6, 0.6) }));
+  return _print.get(color);
+}
+const mirrorMat = new THREE.MeshStandardMaterial({ color: '#f4f6fa', metalness: 1, roughness: 0.14, normalMap: bevelTex, normalScale: new THREE.Vector2(0.9, 0.9) });
+
+// Mirror-tile disco ball: a faceted sphere whose UV grid lines up with the facets, dark grout between tiles.
+function discoTexture() {
+  const W = 512, H = 256, cols = 36, rows = 18, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  x.fillStyle = '#2a2a2e'; x.fillRect(0, 0, W, H);
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    const v = 205 + Math.floor(vrand() * 50);
+    x.fillStyle = `rgb(${v},${v},${v + 4})`;
+    x.fillRect(i * W / cols + 1.2, j * H / rows + 1.2, W / cols - 2.4, H / rows - 2.4);
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = maxAniso;
+  return t;
+}
 
 let building = null;            // which area is being built
 const swayers = [];             // tinsel instanced meshes
@@ -473,13 +584,13 @@ function pixelArt(rows, { cell = 0.025, depth, outline = true, colors = {} } = {
   const byColor = {};
   rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) { const c = r[x]; if (c === '.') continue; (byColor[c] ||= []).push([x, y]); } });
   const gk = cell + '_' + depth;
-  if (!_boxGeo.has(gk)) _boxGeo.set(gk, new THREE.BoxGeometry(cell * 0.93, cell * 0.93, depth));
+  if (!_boxGeo.has(gk)) _boxGeo.set(gk, new THREE.BoxGeometry(cell * 0.975, cell * 0.975, depth));
   const geo = _boxGeo.get(gk);
   const group = new THREE.Group();
   const m4 = new THREE.Matrix4();
   for (const [c, list] of Object.entries(byColor)) {
     const col = colors[c] || PAL[c] || '#ff00ff';
-    const material = col === 'mirror' ? mirrorMat : mat(col, { roughness: 0.55 });
+    const material = col === 'mirror' ? mirrorMat : printMat(col);
     const im = new THREE.InstancedMesh(geo, material, list.length);
     list.forEach(([x, y], i) => { m4.makeTranslation((x - (w - 1) / 2) * cell, ((h - 1) / 2 - y) * cell, depth / 2); im.setMatrixAt(i, m4); });
     im.castShadow = true;
@@ -513,9 +624,18 @@ function badge(text, keys, cell, plate) {
 
 /* ---------------------------------------------------------------- decor builders */
 function tinsel(points, height, color, width = 0.012, sway = 1) {
-  const geo = new THREE.PlaneGeometry(width, height); geo.translate(0, -height / 2, 0);
-  const m = new THREE.MeshStandardMaterial({ color, metalness: 1, roughness: 0.25, side: THREE.DoubleSide });
+  // foil strands twist as they fall, so each one catches the light at a different height (that's the sparkle)
+  const geo = new THREE.PlaneGeometry(width, height, 1, 12); geo.translate(0, -height / 2, 0);
+  const gp = geo.attributes.position;
+  for (let i = 0; i < gp.count; i++) {
+    const y = gp.getY(i), a = Math.sin(y * 23) * 0.9 + y * 4;
+    gp.setXYZ(i, gp.getX(i) * Math.cos(a), y, gp.getX(i) * Math.sin(a));
+  }
+  geo.computeVertexNormals();
+  const m = new THREE.MeshStandardMaterial({ color, metalness: 1, roughness: 0.14, side: THREE.DoubleSide });
   const im = new THREE.InstancedMesh(geo, m, points.length);
+  const tc = new THREE.Color();
+  for (let i = 0; i < points.length; i++) im.setColorAt(i, tc.setScalar(0.7 + vrand() * 0.45));
   const d = points.map(p => ({ x: p.x, z: p.z, ry: rand() * Math.PI, ph: rand() * 6.283, s: 0.9 + rand() * 0.1 }));
   const o = new THREE.Object3D();
   const update = t => {
@@ -562,7 +682,280 @@ function person(h = 1.65) {
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.11, 20, 16), peopleMat);
   head.position.y = len + 2 * r + 0.115;
   g.add(body, head);
+  g.userData.h = h;
+  peopleSlots.push(g);   // swapped for an anime character once the model has loaded
   return g;
+}
+const peopleSlots = [], crowd = [];
+// Anime-style people, male and female. Each person is a clone of one of two VRM models with its own outfit/hair
+// colour. The pose is driven on the loaded original through VRM's humanoid rig, then copied bone-by-bone onto
+// every clone, so each person can idle on their own rhythm. A slot picks its model with userData.gender ('m'/'f').
+// Female outfits below are [top, bottom, hair]; male ones (MALE_OUTFITS) are [clothes, -, hair].
+const OUTFITS = [   // [top, bottom, hair] — multiplied over the model's own textures
+  ['#ff6b9d', '#1f1f26', '#ffffff'], ['#ffd34d', '#2c3e6e', '#5a4a46'], ['#ffffff', '#1f1f26', '#3a3030'],
+  ['#62e0cf', '#e8e2d6', '#ffffff'], ['#b48cff', '#22222a', '#5a4a46'], ['#5b8fff', '#efe9de', '#3a3030'],
+  ['#2a2a30', '#2c3e6e', '#ffffff'], ['#ff8a5b', '#1f1f26', '#5a4a46'],
+];
+// Pose helpers for `act` scripts. Arm angles use the right arm's convention and are mirrored for the left:
+// uz > 0 lowers the arm from the T-pose, uy > 0 swings it forward, ly > 0 bends the elbow forward.
+const POSE = {
+  // tw = internal rotation of the upper arm (with a bent elbow it brings the hand in towards the body's midline)
+  arm(nb, side, [uz, uy, ly, lz = 0, tw = 0]) {
+    const s = side === 'R' ? 1 : -1, P = side === 'R' ? 'right' : 'left', up = nb(P + 'UpperArm');
+    up.rotation.set(0, s * uy, s * uz);
+    if (tw) up.quaternion.multiply(_twist.setFromAxisAngle(_xAxis, tw));
+    nb(P + 'LowerArm').rotation.set(0, s * ly, s * lz);
+  },
+  sit(nb) {
+    for (const [P, s] of [['left', 1], ['right', -1]]) {
+      nb(P + 'UpperLeg').rotation.set(-1.35, 0, s * 0.07);
+      nb(P + 'LowerLeg').rotation.set(1.2, 0, 0);
+    }
+  },
+  mix: (a, b, w) => Array.from({ length: Math.max(a.length, b.length) }, (_, i) => (a[i] ?? 0) + ((b[i] ?? 0) - (a[i] ?? 0)) * w),
+};
+const _twist = new THREE.Quaternion(), _xAxis = new THREE.Vector3(1, 0, 0);
+const smooth = x => x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x);
+// Piecewise pose track: [[startTime, u => params], …]; each segment eases in from the previous one over 0.35s.
+function track(u, segs) {
+  let i = segs.length - 1;
+  while (i > 0 && u < segs[i][0]) i--;
+  const cur = segs[i][1](u);
+  if (i === 0) return cur;
+  const w = smooth((u - segs[i][0]) / 0.35);
+  return w >= 1 ? cur : POSE.mix(segs[i - 1][1](u), cur, w);
+}
+/* ---------------------------------------------------------------- people: props in hands, walking, socialising */
+const _pw = new THREE.Vector3(), _pw2 = new THREE.Vector3(), _ax = new THREE.Vector3();
+// palm of a loaded person in `space`'s local coordinates (null until the model has loaded, or while people are hidden)
+function palmIn(space, slot, side) {
+  const e = state.people && slot.userData.entry;
+  if (!e) return null;
+  const h = e.bone(side === 'R' ? 'rightHand' : 'leftHand');
+  if (!h) return null;
+  h.getWorldPosition(_pw);
+  const m = e.bone(side === 'R' ? 'rightMiddleProximal' : 'leftMiddleProximal');
+  if (m) _pw.lerp(m.getWorldPosition(_pw2), 0.55);
+  return space.worldToLocal(_pw.clone());
+}
+// a held prop (origin at its base, sibling of the holder); tilt > 0 tips its top towards the holder's face
+function holdProp(prop, slot, side, tilt = 0, drop = 0.06) {
+  const p = palmIn(prop.parent, slot, side);
+  prop.visible = !!p;
+  if (!p) return false;
+  prop.position.copy(p); prop.position.y -= drop;
+  const th = slot.rotation.y;
+  prop.quaternion.setFromAxisAngle(_ax.set(-Math.cos(th), 0, Math.sin(th)), tilt);
+  return true;
+}
+// beer: a glass mug with foam, or a bottle
+const beerGlass = new THREE.MeshStandardMaterial({ color: '#ffffff', transparent: true, opacity: 0.22, roughness: 0.03, depthWrite: false, side: THREE.DoubleSide });
+const beerLiquid = new THREE.MeshStandardMaterial({ color: '#eaa318', emissive: '#a85f00', emissiveIntensity: 0.25, transparent: true, opacity: 0.9, roughness: 0.08 });
+const bottleGeo = new THREE.LatheGeometry([[0, 0], [0.031, 0], [0.032, 0.005], [0.032, 0.13], [0.027, 0.16], [0.012, 0.2], [0.011, 0.235], [0.013, 0.24], [0, 0.24]]
+  .map(([x, y]) => new THREE.Vector2(x, y)), 16);
+const bottleMats = ['#2f6b2a', '#5a2e12'].map(c => new THREE.MeshStandardMaterial({ color: c, transparent: true, opacity: 0.88, roughness: 0.08, metalness: 0.1 }));
+function makeBeer(kind, i = 0) {
+  const g = new THREE.Group();
+  const add = (geo, m, y, x = 0) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, 0); g.add(o); return o; };
+  if (kind === 'mug') {
+    add(new THREE.CylinderGeometry(0.043, 0.04, 0.15, 20, 1, true), beerGlass, 0.075);
+    add(new THREE.CylinderGeometry(0.04, 0.04, 0.012, 20), beerGlass, 0.006);
+    add(new THREE.CylinderGeometry(0.04, 0.037, 0.112, 20), beerLiquid, 0.068);
+    add(new THREE.CylinderGeometry(0.041, 0.04, 0.026, 20), mat('#fbf6ea', { roughness: 0.9 }), 0.137);
+    const handle = add(new THREE.TorusGeometry(0.034, 0.007, 8, 16, Math.PI), beerGlass, 0.075, 0.043);
+    handle.rotation.z = -Math.PI / 2;
+  } else {
+    add(bottleGeo, bottleMats[i % 2], 0);
+    add(new THREE.CylinderGeometry(0.0325, 0.0325, 0.055, 20, 1, true), mat('#f2e6c8', { roughness: 0.8, side: THREE.DoubleSide }), 0.075);
+  }
+  g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return g;
+}
+// walking legs and counter-swinging arms; ph = stride phase, amt = 0..1
+POSE.walk = (nb, ph, amt) => {
+  const s = Math.sin(ph), c = Math.cos(ph);
+  nb('leftUpperLeg').rotation.set(-0.42 * s * amt, 0, 0.03);
+  nb('rightUpperLeg').rotation.set(0.42 * s * amt, 0, -0.03);
+  nb('leftLowerLeg').rotation.set(amt * (0.08 + 0.6 * Math.max(0, c)), 0, 0);
+  nb('rightLowerLeg').rotation.set(amt * (0.08 + 0.6 * Math.max(0, -c)), 0, 0);
+  nb('hips').rotation.y = 0.08 * s * amt;
+  nb('spine').rotation.y = -0.1 * s * amt;
+};
+// point and direction along a polyline at fraction s of its length
+function along(pts, s) {
+  const L = []; let tot = 0;
+  for (let i = 1; i < pts.length; i++) { const l = pts[i].distanceTo(pts[i - 1]); L.push(l); tot += l; }
+  let d = Math.min(Math.max(s, 0), 1) * tot, i = 0;
+  while (i < L.length - 1 && d > L[i]) { d -= L[i]; i++; }
+  const a = pts[i], b = pts[i + 1];
+  return { p: a.clone().lerp(b, L[i] ? d / L[i] : 0), dir: b.clone().sub(a) };
+}
+// yaw (for the head) from a person at `from`, facing `face`, towards point `to`
+function headYaw(from, face, to) {
+  const dx = to.x - from.x, dz = to.z - from.z, c = Math.cos(face), s = Math.sin(face);
+  return Math.max(-0.9, Math.min(0.9, Math.atan2(dx * c - dz * s, dx * s + dz * c)));
+}
+const angLerp = (a, b, k) => a + (((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI) * k;
+// conversation in a circle: the speaker gestures with the free hand, listeners turn to them, nod and laugh
+const HOLD = [1.1, 0.5, 1.45], SIP = [0.95, 0.45, 2.3], TOAST = [0.45, 1.25, 0.55];
+const sipWave = (t, i) => { const s = (t + i * 2.3) % 7.5; return s < 1.6 ? Math.sin(Math.PI * s / 1.6) : 0; };
+function chatAct(slot, members, j, off, { drink = true, toast = null } = {}) {
+  return (t, nb, P) => {
+    const n = members.length, turn = Math.floor((t + off) / 3.4), sp = turn % n, tt = (t + off) % 3.4;
+    const me = members[j], h = nb('head');
+    const look = sp === j ? members[(j + 1 + Math.floor((t + off) / 1.7) % (n - 1)) % n] : members[sp];
+    h.rotation.y = 0.75 * headYaw(me.position, me.rotation.y, look.position);
+    if (sp === j) {
+      P.arm(nb, 'L', [0.95 + 0.15 * Math.sin(t * 2.3 + j), 0.6, 1.15 + 0.3 * Math.sin(t * 3.3 + j)]);
+      h.rotation.x = 0.05 + 0.05 * Math.sin(t * 5 + j);
+    } else if (tt > 2.6) {                                       // everyone laughs at the punchline
+      const k = Math.sin(Math.PI * (tt - 2.6) / 0.8);
+      h.rotation.x = -0.16 * k; nb('chest')?.rotation.set(-0.06 * k + 0.03 * Math.sin(t * 16) * k, 0, 0);
+    }
+    if (!drink) return;
+    let R = POSE.mix(HOLD, SIP, sipWave(t, j + off));
+    if (toast != null) {                                         // "Dô!": everyone raises their glass to the middle
+      const q = (t + toast) % 18;
+      if (q < 1.8) R = POSE.mix(R, TOAST, Math.sin(Math.PI * q / 1.8));
+      else if (q < 3.4) R = POSE.mix(HOLD, SIP, Math.sin(Math.PI * (q - 1.8) / 1.6));
+    }
+    P.arm(nb, 'R', R);
+    slot.userData.sip = R === TOAST ? 0 : Math.max(0, (R[2] - HOLD[2]) / (SIP[2] - HOLD[2]));
+  };
+}
+// Two VRM characters from the official VRM samples (VRM Public License: use and modification allowed):
+//   f = pixiv's casual girl, m = VirtualCast's "Seed-san" with his sci-fi gear (robot arm, backpack, arm guards) hidden
+//   and plain sneakers added, since the model is barefoot.
+const MODEL_URLS = { f: ANIME_URL, m: ANIME_MALE_URL };
+const MALE_GEAR = /^(arm_mat|arm_plastic|green_emit|wear_metal|armgear_plastic|robo_face|glass|backpack_metal|backpack_nm|backpack_plastic|anim_logo)\b/;
+const MALE_OUTFITS = [   // [clothes, -, hair] tints for the male model (one baked texture covers top and trousers)
+  ['#3b4a7a', null, '#ffffff'], ['#2d2d33', null, '#ffffff'], ['#7a3040', null, '#c9b8a8'], ['#ffffff', null, '#ffffff'],
+  ['#4f6b45', null, '#c9b8a8'], ['#5b7bb0', null, '#ffffff'],
+];
+function prepareModel(gltf, kind) {
+  const vrm = gltf.userData.vrm;
+  if (!vrm) return null;
+  VRMUtils.removeUnnecessaryVertices(gltf.scene);
+  if (VRMUtils.combineSkeletons) VRMUtils.combineSkeletons(gltf.scene);
+  if (kind === 'm') {
+    const drop = [];
+    const matName = o => (Array.isArray(o.material) ? o.material[0] : o.material)?.name || '';   // MToon adds an outline material
+    vrm.scene.traverse(o => { if (o.isMesh && (o.parent?.name === 'robo_arm' || o.name === 'robo_arm' || MALE_GEAR.test(matName(o)))) drop.push(o); });
+    drop.forEach(o => o.parent.remove(o));
+  }
+  vrm.scene.traverse(o => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
+  vrm.expressionManager?.setValue('happy', kind === 'm' ? 0.3 : 0.45);   // a light smile, baked into every clone
+  vrm.expressionManager?.update();
+  const hum = vrm.humanoid;
+  const nb = n => hum.getNormalizedBoneNode(n);
+  hum.resetNormalizedPose(); hum.update();
+  vrm.scene.updateMatrixWorld(true);
+  if (kind === 'm') {   // sneakers, attached to the foot bones in the rest pose so they follow every pose
+    // rounded sneaker sized to the model's foot (heel ≈ -0.07, toe ≈ +0.2 along z; ankle at ≈ 0.08)
+    const sole = mat('#f3f2ee', { roughness: 0.7 }), upper = mat('#26262c', { roughness: 0.5 });
+    const upperGeo = new THREE.CapsuleGeometry(0.044, 0.15, 6, 16); upperGeo.rotateX(Math.PI / 2); upperGeo.scale(1, 0.72, 1);
+    const soleGeo = new THREE.CapsuleGeometry(0.05, 0.16, 6, 16); soleGeo.rotateX(Math.PI / 2); soleGeo.scale(1, 0.26, 1);
+    for (const side of ['left', 'right']) {
+      const foot = hum.getRawBoneNode(side + 'Foot'), p = foot.getWorldPosition(new THREE.Vector3());
+      const shoe = new THREE.Group();
+      const s1 = new THREE.Mesh(soleGeo, sole); s1.position.set(0, 0.013, 0.065);
+      const s2 = new THREE.Mesh(upperGeo, upper); s2.position.set(0, 0.048, 0.058);
+      const s3 = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.04, 0.05, 16), upper); s3.position.set(0, 0.075, -0.01);   // ankle collar
+      [s1, s2, s3].forEach(m => { m.castShadow = true; shoe.add(m); });
+      shoe.position.set(p.x, 0, p.z);
+      vrm.scene.add(shoe); shoe.updateMatrixWorld(true);
+      foot.attach(shoe);
+    }
+    vrm.scene.updateMatrixWorld(true);
+  }
+  const srcBones = [];
+  vrm.scene.traverse(o => { if (o.isBone) srcBones.push(o); });
+  const H = new THREE.Box3().setFromObject(vrm.scene).getSize(new THREE.Vector3()).y;
+  const hipsH = hum.getRawBoneNode('hips').getWorldPosition(new THREE.Vector3()).y;
+  const rawName = n => hum.getRawBoneNode(n)?.name;
+  const tintFor = kind === 'm'
+    ? ([top, , hair]) => m => /huku_bake/.test(m.name) ? top : /^hair/.test(m.name) ? hair : /body_nm/.test(m.name) ? '#26262a' : null   // body_nm: sci-fi glove → plain dark glove
+    : ([top, bottom, hair]) => m => /Tops/.test(m.name) ? top : /Bottoms/.test(m.name) ? bottom : /HAIR/.test(m.name) ? hair : null;
+
+  // pose: 0 = relaxed idle, 1 = waving, 2 = hand on hip; a slot's own `act` script can override any of it
+  const pose = (t, p) => {
+    const { ph, style } = p;
+    hum.resetNormalizedPose();
+    const br = Math.sin(t * 1.7 + ph), sw = Math.sin(t * 0.55 + ph * 1.7);
+    nb('spine').rotation.x = 0.015 * br;
+    nb('chest')?.rotation.set(0.02 * br, 0.03 * sw, 0);
+    nb('hips').rotation.z = 0.025 * sw;
+    nb('neck')?.rotation.set(0.04, 0, 0);
+    nb('head').rotation.set(0.05 + 0.04 * Math.sin(t * 0.7 + ph), 0.2 * Math.sin(t * 0.33 + ph * 3), -0.05 * sw);
+    nb('leftUpperArm').rotation.set(0, 0.1, -1.22 + 0.03 * br);
+    nb('leftLowerArm').rotation.set(0, -0.25, 0);
+    nb('rightUpperArm').rotation.set(0, -0.1, 1.22 - 0.03 * br);
+    nb('rightLowerArm').rotation.set(0, 0.25, 0);
+    if (style === 1) {
+      nb('rightUpperArm').rotation.set(0, -0.35, -0.75);
+      nb('rightLowerArm').rotation.set(0, 0, -1.25 + 0.35 * Math.sin(t * 6 + ph));
+    } else if (style === 2) {
+      nb('leftUpperArm').rotation.set(0, 0, -0.95);   // elbow out to the side…
+      nb('leftLowerArm').rotation.set(0, 0, -1.35);   // …hand back in on the hip
+    }
+    p.slot.userData.act?.(t, nb, POSE);
+    hum.update();
+    // twist/roll and sleeve bones follow the arms through VRM constraints, so run them before copying
+    vrm.scene.updateMatrixWorld(true);
+    vrm.nodeConstraintManager?.update();
+  };
+  return { kind, vrm, srcBones, H, hipsH, rawName, tintFor, pose };
+}
+function loadAnimePeople() {
+  const loader = new GLTFLoader();
+  loader.register(p => new VRMLoaderPlugin(p));
+  const load = kind => loader.loadAsync(MODEL_URLS[kind]).then(g => prepareModel(g, kind)).catch(() => null);
+  Promise.all([load('f'), load('m')]).then(([f, m]) => {
+    if (!f && !m) return;
+    peopleSlots.forEach((slot, i) => {
+      const want = slot.userData.gender || (i % 2 ? 'm' : 'f');
+      const M = (want === 'm' ? m : f) || f || m;
+      const part = slot.children[0]?.userData.part;
+      const c = cloneSkinned(M.vrm.scene);
+      const k = slot.userData.h / M.H;
+      c.scale.setScalar(k);
+      if (slot.userData.seat != null) c.position.y = slot.userData.seat - M.hipsH * k + 0.07 * k;   // sit on the stool
+      const fits = slot.userData.gender === M.kind || !slot.userData.gender;
+      const outfit = (fits && slot.userData.outfit) || (M.kind === 'm' ? MALE_OUTFITS[i % MALE_OUTFITS.length] : OUTFITS[i % OUTFITS.length]);
+      const colourOf = M.tintFor(outfit);
+      c.traverse(o => {
+        if (!o.isMesh) return;
+        o.userData.part = part;
+        const tint = mm => {
+          const col = colourOf(mm);
+          if (!col || mm.isOutline) return mm;
+          const k2 = mm.clone();
+          if (k2.color) k2.color.set(col);
+          if (k2.shadeColorFactor) k2.shadeColorFactor.set(col).multiplyScalar(0.72);
+          return k2;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(tint) : tint(o.material);
+      });
+      slot.clear(); slot.add(c);
+      const bones = [];   // same traversal order as the model's srcBones (SkeletonUtils keeps the hierarchy)
+      c.traverse(o => { if (o.isBone) bones.push(o); });
+      const cache = {};
+      const entry = { slot, bones, M, ph: vrand() * 6.28, style: slot.userData.style ?? (i % 5 === 2 ? 2 : 0),
+        bone: n => cache[n] ??= c.getObjectByName(M.rawName(n)) };
+      slot.userData.entry = entry;
+      crowd.push(entry);
+    });
+    crowd.update = t => {
+      for (const p of crowd) {
+        let on = true;
+        for (let q = p.slot; q && on; q = q.parent) on = q.visible;
+        if (!on) continue;   // only pose people that are on screen
+        p.M.pose(t, p);
+        const src = p.M.srcBones;
+        for (let j = 0; j < src.length; j++) p.bones[j].quaternion.copy(src[j].quaternion);
+      }
+    };
+  });
 }
 function starShape(ro, ri, n = 5) {
   const s = new THREE.Shape();
@@ -653,14 +1046,67 @@ building = 'photobooth';
 const PB = newArea('photobooth', {
   title: 'Photobooth (Bức tường xám)',
   sub: 'Nền là tường xám có sẵn. Tua rua dán thẳng lên tường ngay sau lưng người chụp, xung quanh là một bộ element pixel retro sắp đặt gọn, cùng tone màu. Phía trước là khung ảnh trắng cầm tay (hoặc đặt trên tripod) cho 3–4 người.',
-  cam: { pos: V(2.6, 1.9, 5.6), tgt: V(0, 1.35, 0.7) },
+  cam: { pos: V(1.3, 1.8, 6.6), tgt: V(0, 1.3, 0.8) },
   explodeCam: { pos: V(6.2, 2.8, 4.6), tgt: V(0, 1.3, 1.5) },
   partyCenter: V(0, 2.3, 1.8),
 });
 {
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(9, 6.5), mat('#4a3426', { roughness: 0.85 }));
-  floor.rotation.x = -Math.PI / 2; floor.position.set(0, 0, 3.1); floor.receiveShadow = true;
+  // the photo wall is the end wall of the right arm (~5m wide); build the rest of that room around it:
+  // floor, side walls with wainscot, ceiling, the fixed bench along the outer wall, downlights, pixel decor.
+  // Walls and ceiling face inwards, so they disappear (cut-away) when the camera orbits outside them.
+  const RL = 7.5;
+  const floor = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(5, RL), 5, RL, FLOOR_TILE), SURF.floor());
+  floor.rotation.x = -Math.PI / 2; floor.position.set(0, 0, RL / 2); floor.receiveShadow = true;
   PB.group.add(floor);
+  const wallM = SURF.creamWall(), woodM = SURF.wainscot();
+  for (const sx of [-1, 1]) {
+    const w = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(RL, 3), RL, 3, WALL_TILE), wallM);
+    w.position.set(sx * 2.5, 1.5, RL / 2); w.rotation.y = -sx * Math.PI / 2; w.receiveShadow = true;
+    const ws = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(RL, 1), RL, 1, WOOD_TILE), woodM);
+    ws.position.set(sx * 2.496, 0.5, RL / 2); ws.rotation.y = -sx * Math.PI / 2; ws.receiveShadow = true;
+    PB.group.add(w, ws);
+  }
+  const ceil = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(5, RL), 5, RL, WALL_TILE), surface('beige_wall_001', { tint: '#5c5650', fallback: '#4a4540', rough: false }));
+  ceil.rotation.x = Math.PI / 2; ceil.position.set(0, 3, RL / 2); ceil.receiveShadow = true;
+  PB.group.add(ceil);
+  // fixed bench along the outer wall (same as in the overall plan: starts ~1.8m from the photo wall)
+  {
+    const L = RL - 1.8, zc = 1.8 + L / 2;
+    const b = (w, h, d, m, x, y) => { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, zc); o.castShadow = o.receiveShadow = true; PB.group.add(o); };
+    b(0.42, 0.3, L, mat('#3a2a20'), 2.26, 0.15);
+    b(0.48, 0.1, L, mat('#7a2430', { roughness: 0.7 }), 2.24, 0.35);
+    b(0.1, 0.5, L, mat('#7a2430', { roughness: 0.7 }), 2.44, 0.65);
+  }
+  // recessed downlights
+  for (const x of [-1.2, 1.2]) for (const z of [2.0, 4.5, 6.8]) {
+    const d = new THREE.Mesh(new THREE.CircleGeometry(0.07, 20), new THREE.MeshStandardMaterial({ color: '#fff3dc', emissive: '#ffe2b0', emissiveIntensity: 2 }));
+    d.rotation.x = Math.PI / 2; d.position.set(x, 2.995, z); PB.group.add(d);
+  }
+  // a few pixel elements on the side walls, same set as the rest of the venue
+  const sideDecor = [[1, 'star', { X: PAL.Y }, 0.026, 2.7, 1.95], [1, 'controller', {}, 0.024, 4.1, 1.6], [1, 'envelope', { X: '#ffffff' }, 0.028, 5.5, 2.05], [1, 'heart', { X: PAL.P }, 0.03, 6.8, 1.75],
+    [-1, 'heart', { X: PAL.R }, 0.032, 2.2, 1.8], [-1, 'ghost', { X: PAL.C }, 0.024, 3.7, 2.1], [-1, 'coin', {}, 0.03, 5.0, 1.7], [-1, 'pacman', {}, 0.026, 6.4, 2.0]];
+  for (const [sx, sh, colors, cell, z, y] of sideDecor) {
+    const el = pixelArt(SHAPES[sh], { cell, colors });
+    const g = new THREE.Group(); g.position.set(sx * 2.49, y, z); g.rotation.y = -sx * Math.PI / 2; g.add(el);
+    PB.group.add(g);
+  }
+  // pixel strings across the ceiling, as in the rest of the venue
+  for (const [z, shape, col] of [[2.6, 'heart', PAL.P], [5.3, 'heart', PAL.R]]) {
+    const pts = sagPoints(V(-2.5, 2.96, z), V(2.5, 2.96, z), 0.22, 30);
+    PB.group.add(stringMesh(pts, '#3a2a20', 0.003));
+    const curve = new THREE.CatmullRomCurve3(pts);
+    for (let i = 1; i < 10; i++) {
+      const hg = new THREE.Group(); hg.position.copy(curve.getPointAt(i / 10));
+      hg.add(rod(V(0, 0, 0), V(0, -0.04, 0), 0.0015, mat('#3a2a20')));
+      const h = pixelArt(SHAPES[i % 3 === 0 ? 'envelope' : shape], { cell: 0.014, colors: { X: i % 3 === 0 ? '#ffffff' : i % 2 ? col : PAL.Y } });
+      h.position.y = -0.11; hg.add(h); PB.group.add(hg);
+      anim(t => { hg.rotation.z = Math.sin(t * 1.5 + i + z) * 0.07; });
+    }
+  }
+  // photographer's softbox from the camera side: soft frontal light like a real photobooth setup
+  const key = new THREE.SpotLight('#fff1e0', 26, 12, 0.62, 1, 1.6);
+  key.position.set(1.4, 2.7, 5.2); key.target.position.set(0, 1.3, 0);
+  PB.group.add(key, key.target);
 }
 
 // 1 — wall
@@ -670,7 +1116,7 @@ const pb1 = part(PB, 'pb-wall', '1', 'Nền xám (dùng tường có sẵn)', `
   <li>Các lớp từ tường ra ngoài: tường → tua rua → element → người → khung ảnh. Bấm <b>Tách lớp</b> để xem riêng từng lớp.</li></ul>`,
   { anchor: V(-2.35, 0.25, 0.06), view: V(0.3, 0.2, 1) });
 {
-  const wall = new THREE.Mesh(new THREE.BoxGeometry(5, 2.8, 0.12), new THREE.MeshStandardMaterial({ color: '#8b8f96', roughness: 0.95 }));
+  const wall = new THREE.Mesh(tileUV(new THREE.BoxGeometry(5, 2.8, 0.12), 5, 2.8, WALL_TILE), SURF.greyWall());
   wall.position.set(0, 1.4, -0.06); wall.receiveShadow = true;
   const base = new THREE.Mesh(new THREE.BoxGeometry(5, 0.08, 0.02), mat('#4b4e55'));
   base.position.set(0, 0.04, 0.01);
@@ -682,7 +1128,7 @@ const pb1 = part(PB, 'pb-wall', '1', 'Nền xám (dùng tường có sẵn)', `
 const pb2 = part(PB, 'pb-tinsel', '2', 'Tua rua dán thẳng lên tường', `
   <ul><li>Mô tả trên bảng: "tua rua dán thẳng lên tường". Không cần thanh treo: dán mép trên của tua rua thẳng lên tường, thả xuôi thành dải.</li>
   <li>Chỉ dán ở <b>giữa tường, ngay sau lưng người chụp</b> (4 dải × 50cm, sát nhau thành một mảng ~2,3m × 1,7m). Hai bên để trống nền xám cho element nổi bật, ảnh nhìn gọn và sang hơn.</li>
-  <li>Mép trên tua rua thấp hơn hàng tiêu đề REV26 nên hai thứ không đè lên nhau.</li>
+  <li>Mép trên tua rua thấp hơn hàng tiêu đề REVEILLON 2026 nên hai thứ không đè lên nhau.</li>
   <li><em>Gợi ý:</em> dán mép trên bằng băng dính giấy để không hỏng tường; chặn thêm vài điểm ở giữa dải cho tua rua nằm sát tường.</li></ul>`,
   { explode: V(0, 0, 0.3), anchor: V(-0.9, 2.3, 0.05), view: V(0.2, 0.1, 1) });
 {
@@ -704,12 +1150,12 @@ const pb2 = part(PB, 'pb-tinsel', '2', 'Tua rua dán thẳng lên tường', `
 // 3 — a small, deliberate set of pixel elements in a retro-arcade layout
 const pb3 = part(PB, 'pb-elem', '3', 'Element pixel (bố cục retro arcade)', `
   <ul><li>Ít element, sắp đặt có chủ đích như poster game 80s thay vì dán kín tường. Mỗi element đều có viền đen dày cho đúng chất pixel.</li>
-  <li><b>Hàng tiêu đề trên cùng:</b> Pac-Man ăn một hàng chấm và một chấm to, ở giữa là chữ <b>REV26</b> (~1,1m), bên phải là 3 con ma quay mặt vào giữa. Đây là điểm nhấn chính, nằm ngay trên đầu người chụp nên luôn lọt khung ảnh.</li>
+  <li><b>Hàng tiêu đề trên cùng:</b> Pac-Man ăn một hàng chấm và một chấm to, ở giữa là chữ <b>REVEILLON 2026</b> (~2,4m), bên phải là 3 con ma quay mặt vào giữa. Đây là điểm nhấn chính, nằm ngay trên đầu người chụp nên luôn lọt khung ảnh.</li>
   <li><b>Hai bên đối xứng</b> trên nền xám: trái là trái tim hồng to + tay cầm game, phải là ngôi sao gương (kiểu quả cầu disco) + nút play. Mỗi cái ~45–50cm.</li>
   <li><b>4 tia lấp lánh</b> pixel nhỏ (~22cm) rải quanh để lấp khoảng trống.</li>
   <li><b>4 sọc ngang</b> vàng, hồng, tím, xanh chạy dọc chân tường, kiểu sọc retro 80s. Dùng giấy màu hoặc băng dính màu bản 5cm.</li>
   <li>Chỉ dùng màu trong bảng màu bên dưới để cả bức tường cùng một tone.</li>
-  <li>Tổng cộng: 1 Pac-Man, 3 ma, 5 chấm, 1 chữ REV26, 1 trái tim, 1 tay cầm game, 1 ngôi sao gương, 1 nút play, 4 tia lấp lánh, 4 sọc chân tường.</li></ul>`,
+  <li>Tổng cộng: 1 Pac-Man, 3 ma, 5 chấm, 1 chữ REVEILLON 2026, 1 trái tim, 1 tay cầm game, 1 ngôi sao gương, 1 nút play, 4 tia lấp lánh, 4 sọc chân tường.</li></ul>`,
   { explode: V(0, 0, 0.65), anchor: V(-1.85, 1.95, 0.08), view: V(0.25, 0.15, 1) });
 {
   const Z = 0.05;
@@ -717,15 +1163,15 @@ const pb3 = part(PB, 'pb-elem', '3', 'Element pixel (bố cục retro arcade)', 
   const mirrorX = rows => rows.map(r => [...r].reverse().join(''));
   const SPARKLE = ['...X...', '...X...', '..XWX..', 'XXWWWXX', '..XWX..', '...X...', '...X...'];
 
-  // header row: Pac-Man → dots → power pellet → REV26 ← three ghosts
-  const HY = 2.48;
-  put(pixelArt(SHAPES.pacman, { cell: 0.028 }), -2.02, HY);
-  [-1.6, -1.4, -1.2, -1.0].forEach(x => put(pixelArt(['W'], { cell: 0.036 }), x, HY));
-  put(pixelArt(['WW', 'WW'], { cell: 0.036, colors: { W: PAL.Y } }), -0.77, HY);
-  const rev = put(pixelText('REV26', ['P', 'Y', 'C', 'I', 'L'], 0.036, { depth: 0.016 }), 0, HY);
+  // header row: Pac-Man → dots → power pellet → REVEILLON 2026 ← three ghosts
+  const HY = 2.5;
+  put(pixelArt(SHAPES.pacman, { cell: 0.024 }), -2.15, HY);
+  [-1.83, -1.68].forEach(x => put(pixelArt(['W'], { cell: 0.03 }), x, HY));
+  put(pixelArt(['WW', 'WW'], { cell: 0.03, colors: { W: PAL.Y } }), -1.5, HY);
+  const rev = put(pixelText('REVEILLON 2026', ['P', 'Y', 'C', 'I', 'L', 'P', 'Y', 'C', 'I', 'P', 'Y', 'C', 'I'], 0.03, { depth: 0.016 }), 0, HY);
   const ghostL = mirrorX(SHAPES.ghost);
-  [[0.94, 'P'], [1.44, 'C'], [1.94, 'I']].forEach(([x, k], i) =>
-    put(pixelArt(ghostL, { cell: 0.026, colors: { X: PAL[k] } }), x, HY + (i % 2 ? 0.03 : -0.01)));
+  [[1.5, 'P'], [1.86, 'C'], [2.22, 'I']].forEach(([x, k], i) =>
+    put(pixelArt(ghostL, { cell: 0.02, colors: { X: PAL[k] } }), x, HY + (i % 2 ? 0.03 : -0.01)));
 
   // left column
   const heart = put(pixelArt(SHAPES.heart, { cell: 0.042, colors: { X: PAL.P } }), -1.86, 1.58, 0.12);
@@ -812,37 +1258,200 @@ const pb6 = part(PB, 'pb-tripod', '6', 'Hoặc đặt đứng trên tripod', `
   pb6.group.add(clamp);
 }
 
-// 7 — people for scale
-const pb7 = part(PB, 'pb-people', '7', 'Người chụp (để so tỉ lệ)', `
-  <ul><li>4 người cao ~1,6–1,7m đứng sau khung để kiểm tra khung đủ to cho 3–4 người.</li>
+// 7 — guests taking photos: two groups of four take turns in front of the photographer
+const pb7 = part(PB, 'pb-people', '7', 'Khách chụp ảnh (vào/ra theo lượt)', `
+  <ul><li>Mô phỏng luồng khách thật: 2 nhóm × 4 người (nam và nữ) thay phiên nhau. Nhóm chờ đứng nói chuyện ở bên phải khung; tới lượt thì đi vào đứng sau khung, tạo dáng (vẫy tay, chữ V, chống hông, giơ tay hò reo), chụp 3 kiểu, rồi đi ra bên trái, vòng phía sau photographer về lại hàng chờ.</li>
+  <li>Mỗi lượt ~12 giây trong mô hình (ngoài thực tế nên tính ~1–2 phút/nhóm). Khung vừa 4 người đứng sát nhau, cao ~1,6–1,8m.</li>
+  <li><em>Gợi ý thực tế:</em> chừa lối vào/ra ở hai bên khung, chỗ xếp hàng không chắn lối đi chung, và khoảng trống ~2,5m trước khung cho photographer.</li>
   <li>Ẩn/hiện bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
-  { explode: V(0, 0, 1.3), anchor: V(-0.57, 1.85, 0.8), view: V(0.5, 0.2, 1) });
-[[-0.57, 1.62], [-0.19, 1.7], [0.19, 1.6], [0.57, 1.66]].forEach(([x, h]) => { const p = person(h); p.position.set(x, 0, 0.8); pb7.group.add(p); });
+  { explode: V(0, 0, 1.3), anchor: V(-0.57, 1.95, 0.8), view: V(0.45, 0.4, 1), minDist: 4.5 });
+const PB_CYCLE = 24, SHOTS = [4.6, 6.3, 8.0];
+{
+  const X = [-0.57, -0.19, 0.19, 0.57];
+  const QUEUE = [V(1.15, 0, 2.15), V(1.65, 0, 2.3), V(1.2, 0, 2.75), V(1.7, 0, 2.95)], QC = V(1.43, 0, 2.55);
+  // pose per shot per member: the last shot is everyone cheering
+  const POSES = [['wave', 'peace', 'hip', 'peace'], ['peace', 'hip', 'wave', 'cheer'], ['cheer', 'cheer', 'cheer', 'cheer']];
+  const POSE_ARMS = {
+    wave: t => ({ R: [-0.75, -0.35, 0, -1.0 + 0.3 * Math.sin(t * 7)] }),
+    peace: () => ({ R: [-0.05, 0.75, 2.45, 0, 0.3] }),
+    hip: () => ({ L: [0.95, 0, 0, 1.35] }),
+    cheer: t => ({ R: [-1.15, 0.15, 0.25 + 0.1 * Math.sin(t * 9)], L: [-1.15, 0.15, 0.25 + 0.1 * Math.sin(t * 9 + 1)] }),
+  };
+  const REL = [1.22, -0.1, 0.25];
+  const OUTFIT_F = [['#ff6b9d', '#1f1f26', '#ffffff'], ['#ffd34d', '#2c3e6e', '#5a4a46'], ['#62e0cf', '#e8e2d6', '#3a3030'], ['#b48cff', '#22222a', '#ffffff']];
+  const OUTFIT_M = [['#2d2d33', null, '#ffffff'], ['#ffffff', null, '#ffffff'], ['#3b4a7a', null, '#c9b8a8'], ['#7a3040', null, '#ffffff']];
+  const walkers = [];
+  for (let g = 0; g < 2; g++) {
+    const members = [];
+    for (let j = 0; j < 4; j++) {
+      const male = (j + g) % 2 === 1;
+      const sl = person(male ? 1.74 + j * 0.01 : 1.6 + j * 0.015);
+      sl.userData.gender = male ? 'm' : 'f';
+      sl.userData.outfit = male ? OUTFIT_M[(j + g * 2) % 4] : OUTFIT_F[(j + g * 2) % 4];
+      pb7.group.add(sl); members.push(sl);
+      const spot = V(X[j], 0, 0.8), exit = V(-1.75 - 0.12 * j, 0, 1.55 + 0.32 * j), d = j * 0.3;
+      const legs = [   // [start, end, path] in the group's own clock (0..24)
+        [0 + d, 2.6 + d, [QUEUE[j], V(1.1, 0, 0.72), spot]],
+        [9.5 + d, 11.6 + d, [spot, V(-1.3, 0, 0.72), exit]],
+        [12.6 + d, 17.4 + d, [exit, V(-1.75, 0, 4.35 + 0.25 * j), V(1.3, 0, 4.35 + 0.25 * j), QUEUE[j]]],
+      ];
+      walkers.push({ sl, g, j, legs, spot, members });
+      sl.position.copy(QUEUE[j]);
+      sl.userData.walk = { ph: 0, amt: 0 };
+      sl.userData.act = (t, nb, P) => {
+        const u = ((t + g * 12) % PB_CYCLE + PB_CYCLE) % PB_CYCLE, w = sl.userData.walk;
+        if (w.amt > 0.01) {
+          P.walk(nb, w.ph, w.amt);
+          P.arm(nb, 'R', [1.25, 0.3 * Math.sin(w.ph) * w.amt, 0.35]);
+          P.arm(nb, 'L', [1.25, -0.3 * Math.sin(w.ph) * w.amt, 0.35]);
+          return;
+        }
+        if (u > 2.9 && u < 9.6) {                                       // posing for the photographer
+          const k = u < SHOTS[0] + 0.25 ? 0 : u < SHOTS[1] + 0.25 ? 1 : 2;
+          const cur = POSE_ARMS[POSES[k][j]](t), prev = k ? POSE_ARMS[POSES[k - 1][j]](t) : {};
+          const bl = k ? smooth((u - SHOTS[k - 1] - 0.25) / 0.35) : smooth((u - 2.9) / 0.4);
+          for (const side of ['R', 'L']) P.arm(nb, side, POSE.mix(prev[side] || REL, cur[side] || REL, bl));
+          nb('head').rotation.set(0.02, 0, (j % 2 ? 0.12 : -0.12) * bl);
+          return;
+        }
+        if (u > 17) chatAct(sl, members, j, g * 2.1, { drink: false })(t, nb, P);   // chatting while waiting
+      };
+    }
+  }
+  // two guests sitting on the bench, chatting over a beer
+  const benchPair = [];
+  [[4.35, 'm', ['#4f6b45', null, '#ffffff'], 1.74], [5.0, 'f', ['#ff8a5b', '#1f1f26', '#5a4a46'], 1.6]].forEach(([z, gender, outfit, h]) => {
+    const sl = person(h);
+    sl.userData.gender = gender; sl.userData.outfit = outfit; sl.userData.seat = 0.4;
+    sl.position.set(2.2, 0, z); sl.rotation.y = -Math.PI / 2 + (benchPair.length ? 0.35 : -0.35);   // turned a little towards each other
+    pb7.group.add(sl); benchPair.push(sl);
+  });
+  benchPair.forEach((sl, j) => {
+    const chat = chatAct(sl, benchPair, j, 0.7);
+    sl.userData.act = (t, nb, P) => {
+      for (const [side, s2] of [['left', 1], ['right', -1]]) { nb(side + 'UpperLeg').rotation.set(-1.5, 0, s2 * 0.06); nb(side + 'LowerLeg').rotation.set(1.45, 0, 0); }
+      chat(t, nb, P);
+    };
+    const beer = makeBeer(j ? 'bottle' : 'mug', j); pb7.group.add(beer);
+    anim(() => holdProp(beer, sl, 'R', 0.95 * (sl.userData.sip || 0)));
+  });
+  // move everyone along their paths; heading follows the walking direction, otherwise faces the camera / the queue circle
+  anim((t, dt) => {
+    for (const W of walkers) {
+      const u = ((t + W.g * 12) % PB_CYCLE + PB_CYCLE) % PB_CYCLE, sl = W.sl;
+      let moving = null, face;
+      for (const [a, b, pts] of W.legs) if (u >= a && u < b) {
+        const k = (u - a) / (b - a), s2 = 0.5 * k + 0.5 * smooth(k);
+        const r = along(pts, s2);
+        sl.position.copy(r.p); moving = r;
+        sl.userData.walk.amt = Math.min(1, (u - a) / 0.3, (b - u) / 0.3);
+        sl.userData.walk.ph = (u - a) * Math.PI * 2 * 1.9;
+      }
+      if (moving) face = Math.atan2(moving.dir.x, moving.dir.z);
+      else {
+        sl.userData.walk.amt = 0;
+        const atSpot = u >= W.legs[0][1] && u < W.legs[1][0];
+        if (atSpot) { sl.position.copy(W.spot); face = 0; }
+        else { const q = QUEUE[W.j]; if (u >= W.legs[2][1] || u < W.legs[0][0]) sl.position.copy(q); face = Math.atan2(QC.x - q.x, QC.z - q.z); }
+      }
+      sl.rotation.y = angLerp(sl.rotation.y, face, Math.min(1, dt * 9));
+    }
+  });
+}
 PB.peoplePart = pb7;
+
+// 8 — photographer with camera and flash
+const pb8 = part(PB, 'pb-photographer', '8', 'Photographer', `
+  <ul><li>Đứng cách khung ~2,5m, ngay giữa. Khi nhóm vào vị trí thì giơ máy lên, chụp 3 kiểu (có đèn flash), giữa các lượt thì hạ máy xem lại ảnh và vẫy tay gọi nhóm tiếp theo.</li>
+  <li><em>Gợi ý thực tế:</em> dùng ống 24–35mm để lấy trọn khung + tường element; flash rời hắt trần hoặc softbox để không bị bóng gắt lên tường; đánh dấu chỗ đứng của photographer bằng băng dính.</li>
+  <li>Ẩn/hiện bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
+  { explode: V(0, 0, 2.2), anchor: V(0.15, 2.05, 3.4), view: V(0.6, 0.35, -0.2), minDist: 2.2 });
+{
+  const G = pb8.group;
+  const ph = person(1.66);
+  ph.userData.gender = 'f'; ph.userData.outfit = ['#e8e2d6', '#2c3e6e', '#3a3030'];
+  ph.position.set(0.15, 0, 3.4); ph.rotation.y = Math.PI;
+  G.add(ph); PB.extraPeople = [ph];
+  const UP = [0.95, 1.2, 2.3, 0, -1.45], DOWN = [1.05, 0.6, 1.9, 0, 0.5];   // UP: elbows down, camera at the eye
+  ph.userData.act = (t, nb, P) => {
+    const u = t % 12, up = smooth((u - 3.0) / 0.5) * (1 - smooth((u - 9.4) / 0.5));
+    P.arm(nb, 'R', POSE.mix(DOWN, UP, up));
+    P.arm(nb, 'L', u > 0.3 && u < 2.4 ? [-0.6, -0.3, 0, -1.0 - 0.35 * Math.sin(t * 7)] : POSE.mix(DOWN, UP, up));   // waves the next group in
+    nb('head').rotation.set(0.45 * (1 - up) - 0.05 * up, 0, 0);
+    for (const side of ['left', 'right']) { nb(side + 'UpperLeg').rotation.x = -0.25 * up; nb(side + 'LowerLeg').rotation.x = 0.45 * up; }   // slight crouch to shoot
+    if (ph.userData.entry) ph.children[0].position.y = -0.035 * up;
+  };
+  // camera body, lens and a speedlight on top
+  const cam = new THREE.Group();
+  const blk = mat('#141416', { roughness: 0.45 });
+  const add = (geo, m, x, y, z, rx = 0) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.rotation.x = rx; o.castShadow = true; cam.add(o); return o; };
+  add(new THREE.BoxGeometry(0.14, 0.095, 0.075), blk, 0, 0.0475, 0);
+  add(new THREE.CylinderGeometry(0.036, 0.038, 0.09, 24), blk, 0, 0.045, 0.08, Math.PI / 2);
+  add(new THREE.CircleGeometry(0.028, 24), new THREE.MeshStandardMaterial({ color: '#203040', metalness: 0.8, roughness: 0.05 }), 0, 0.045, 0.126);
+  add(new THREE.BoxGeometry(0.06, 0.05, 0.045), blk, 0, 0.12, 0.005);
+  const flashFace = add(new THREE.PlaneGeometry(0.05, 0.03), new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#ffffff', emissiveIntensity: 0 }), 0, 0.128, 0.0285);
+  G.add(cam);
+  const flashLight = new THREE.PointLight('#eef3ff', 0, 9, 2);
+  const flashGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowMat.map, color: '#e6eeff', blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: 0 }));
+  flashGlow.scale.set(0.9, 0.9, 1);
+  G.add(flashLight, flashGlow);
+  anim(t => {
+    const u = t % 12, up = smooth((u - 3.0) / 0.5) * (1 - smooth((u - 9.4) / 0.5));
+    const pr = palmIn(G, ph, 'R'), pl = palmIn(G, ph, 'L');
+    cam.visible = !!pr;
+    if (pr) {
+      cam.position.copy(pr); if (pl && up > 0.5) cam.position.lerp(pl, 0.5);
+      cam.position.y -= 0.03; cam.position.z -= 0.05;
+      cam.rotation.set(-0.9 * (1 - up), Math.PI, 0);   // lowered: lens points down so she can check the screen
+    }
+    let f = 0;
+    for (const s of SHOTS) if (u >= s && u < s + 0.35) f = Math.exp(-(u - s) * 18);
+    flashLight.intensity = 160 * f; flashFace.material.emissiveIntensity = 6 * f;
+    flashGlow.material.opacity = f; flashGlow.visible = f > 0.01 && cam.visible;
+    flashLight.position.copy(cam.position).add(V(0, 0.15, -0.05)); flashGlow.position.copy(flashLight.position);
+  });
+}
 finalize(PB);
 
 /* ================================================================ AREA 2 — STAGE */
 building = 'stage';
 const ST = newArea('stage', {
   title: 'Phía sân khấu',
-  sub: 'Chữ pixel REV26:….. trên sân khấu, màn chiếu cho game (bật/tắt được), đèn trang trí, element dán kín tường, trang trí trần và dây treo.',
+  sub: 'Chữ pixel REVEILLON 2026:….. trên sân khấu, các thí sinh lần lượt lên hát, bàn ban giám khảo chấm điểm, màn chiếu (bật/tắt được), đèn trang trí, element dán kín tường, trang trí trần và dây treo.',
   cam: { pos: V(1.8, 1.95, 8.6), tgt: V(0, 1.75, 1.6) },
   explodeCam: { pos: V(4.6, 4.8, 8.8), tgt: V(0, 2.0, 2.3) },
   partyCenter: V(0, 2.4, 2.8),
 });
 {
-  const wallMat = new THREE.MeshStandardMaterial({ color: '#d9cdbb', roughness: 0.9 });
-  const woodMat = new THREE.MeshStandardMaterial({ color: '#6e4a30', roughness: 0.7 });
-  const plane = (w, h, m, pos, rotY = 0) => { const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), m); p.position.copy(pos); p.rotation.y = rotY; p.receiveShadow = true; ST.group.add(p); };
+  const wallMat = SURF.creamWall();
+  const woodMat = SURF.wainscot();
+  const plane = (w, h, m, pos, rotY = 0) => {
+    const p = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(w, h), w, h, m === woodMat ? WOOD_TILE : WALL_TILE), m);
+    p.position.copy(pos); p.rotation.y = rotY; p.receiveShadow = true; ST.group.add(p);
+  };
   plane(7, 3, wallMat, V(0, 1.5, 0));
   plane(7, 1, woodMat, V(0, 0.5, 0.004));
   plane(5, 3, wallMat, V(-3.5, 1.5, 2.5), Math.PI / 2);
   plane(5, 1, woodMat, V(-3.496, 0.5, 2.5), Math.PI / 2);
   plane(5, 3, wallMat, V(3.5, 1.5, 2.5), -Math.PI / 2);
   plane(5, 1, woodMat, V(3.496, 0.5, 2.5), -Math.PI / 2);
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(7, 5), mat('#4a3426', { roughness: 0.85 }));
+  const floor = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(7, 5), 7, 5, FLOOR_TILE), SURF.floor());
   floor.rotation.x = -Math.PI / 2; floor.position.set(0, 0, 2.5); floor.receiveShadow = true;
   ST.group.add(floor);
+  // ceiling: faces down, so it closes the room from the default view and disappears when orbiting above it
+  const ceil = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(7, 5), 7, 5, WALL_TILE), surface('beige_wall_001', { tint: '#5c5650', fallback: '#4a4540', rough: false }));
+  ceil.rotation.x = Math.PI / 2; ceil.position.set(0, 3, 2.5); ceil.receiveShadow = true;
+  ST.group.add(ceil);
+  // two warm stage wash lights on the ceiling, aimed at the back wall
+  for (const sx of [-1, 1]) {
+    const sp = new THREE.SpotLight('#ffd6a0', 34, 10, 0.46, 0.75, 1.5);
+    sp.position.set(sx * 2.1, 2.9, 4.3); sp.target.position.set(sx * 0.8, 1.3, 0);
+    const can = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 0.2, 20), mat('#141416', { roughness: 0.35, metalness: 0.6 }));
+    can.position.copy(sp.position).setY(2.88); can.lookAt(sp.target.position); can.rotateX(-Math.PI / 2);
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.065, 20), new THREE.MeshBasicMaterial({ color: '#fff3dc' }));
+    lens.position.set(0, -0.101, 0); lens.rotation.x = Math.PI / 2; can.add(lens);
+    ST.group.add(sp, sp.target, can);
+  }
   const cl = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(7, 0.001, 5)),
     new THREE.LineBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.2 }));
   cl.position.set(0, 3, 2.5);
@@ -857,7 +1466,7 @@ const st1 = part(ST, 'st-stage', '1', 'Khu vực sân khấu (không có bục)'
   <li>Tường gỗ/kem dựng theo ảnh địa điểm. Cần đo thực tế để chỉnh.</li></ul>`,
   { anchor: V(-1.75, 0.15, 2.0), view: V(0.3, 0.6, 1), minDist: 3.5 });
 {
-  const zone = new THREE.Mesh(new THREE.PlaneGeometry(4, 2), mat('#5a4030', { roughness: 0.9 }));
+  const zone = new THREE.Mesh(new THREE.PlaneGeometry(4, 2), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }));
   zone.rotation.x = -Math.PI / 2; zone.position.set(0, 0.002, 1.0); zone.receiveShadow = true;
   st1.group.add(zone);
   const tape = mat(PAL.Y, { roughness: 0.5 });
@@ -868,26 +1477,29 @@ const st1 = part(ST, 'st-stage', '1', 'Khu vực sân khấu (không có bục)'
 }
 
 // 2 — REV26 pixel text
-let revDimLabel, revHolder;
-const st2 = part(ST, 'st-rev', '2', 'Chữ pixel REV26:…..', `
-  <ul><li>Ghi chú trên bảng: "Sân khấu: ghi tên bằng pixel REV26:….." Phần sau dấu ":" chưa chốt nên mô hình để 5 ô nhấp nháy.</li>
-  <li>Mô hình: mỗi ô 5cm, chữ cao ~45cm, phần "REV26:" dài ~1,65m.</li>
+let revDimLabel, revHolder, revW = 3.3, singingNow = null;   // singingNow: set by the contestants (part 10), read by the screen
+const fmtM = v => '≈' + v.toFixed(2).replace('.', ',') + 'm';
+const st2 = part(ST, 'st-rev', '2', 'Chữ pixel REVEILLON 2026:…..', `
+  <ul><li>Ghi chú trên bảng: "Sân khấu: ghi tên bằng pixel REV26:….." Nay viết đầy đủ <b>REVEILLON 2026:</b>. Phần sau dấu ":" chưa chốt nên mô hình để 5 ô nhấp nháy.</li>
+  <li>Mô hình: mỗi ô 4cm, chữ cao ~36cm, phần "REVEILLON 2026:" dài ~3,3m.</li>
   <li>Màu từng chữ xen kẽ theo bảng màu neon, có viền đen.</li>
-  <li>Khi bật <b>Màn chiếu</b>, màn che đúng chỗ chữ, nên mô hình dời chữ lên phía trên màn và thu nhỏ còn ~75% (dài ~1,25m, mỗi ô ~3,75cm). Đây là một phương án bố trí, có thể đổi.</li></ul>`,
+  <li>Khi bật <b>Màn chiếu</b>, màn che đúng chỗ chữ, nên mô hình dời chữ lên phía trên màn và thu nhỏ còn ~75% (dài ~2,5m, mỗi ô ~3cm). Đây là một phương án bố trí, có thể đổi.</li></ul>`,
   { explode: V(0, 0, 0.6), view: V(0, 0.05, 1), minDist: 2.6 });
 {
   revHolder = new THREE.Group(); revHolder.position.set(0, 2.0, 0); st2.group.add(revHolder);
-  const rev = pixelText('REV26:', ['P', 'Y', 'C', 'B', 'V', 'L'], 0.05, { depth: 0.02 });
-  rev.position.set(-0.275, 0, 0.002);
+  const rev = pixelText('REVEILLON 2026:', ['P', 'Y', 'C', 'B', 'V', 'L', 'P', 'Y', 'C', 'B', 'V', 'L', 'P', 'Y'], 0.04, { depth: 0.02 });
+  revW = rev.userData.size.w;
+  const total = revW + 0.08 + 0.48, x0 = -total / 2;   // text + gap + 5 dots, centred
+  rev.position.set(x0 + revW / 2, 0, 0.002);
   revHolder.add(rev);
   const dots = [];
   for (let i = 0; i < 5; i++) {
-    const d = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.046, 0.02), mat('#ffffff', { roughness: 0.4 }));
-    d.position.set(0.65 + i * 0.1, -0.15, 0.012); d.castShadow = true;
+    const d = new THREE.Mesh(new THREE.BoxGeometry(0.037, 0.037, 0.02), mat('#ffffff', { roughness: 0.4 }));
+    d.position.set(x0 + revW + 0.08 + 0.02 + i * 0.1, -0.12, 0.012); d.castShadow = true;
     revHolder.add(d); dots.push(d);
   }
   anim(t => { const n = Math.floor(t * 2.5) % 7; dots.forEach((d, i) => d.visible = i < n); });
-  revDimLabel = dim(ST, revHolder, V(-1.1, -0.31, 0.03), V(0.55, -0.31, 0.03), '≈1,65m').children[1].element;
+  revDimLabel = dim(ST, revHolder, V(x0, -0.26, 0.03), V(x0 + revW, -0.26, 0.03), fmtM(revW)).children[1].element;
   // When the projection screen is on, the sign moves above the screen and shrinks to 75%
   anim((t, dt) => {
     const k = 1 - Math.exp(-dt * 5);
@@ -957,7 +1569,7 @@ const st4 = part(ST, 'st-sconce', '4', 'Giấu đèn tường bằng element', `
 const st5 = part(ST, 'st-wall', '5', 'Element pixel dán kín tường', `
   <ul><li>Ghi chú trên bảng: "Có thể spam element lên tường".</li>
   <li>Tường trái: hàng ma đuổi Pac-Man như ảnh tham khảo, chữ LET'S PLAY, tay cầm game, trái tim, đồng xu, ngôi sao.</li>
-  <li>Tường sau: vài element nhỏ quanh chữ REV26.</li>
+  <li>Tường sau: vài element nhỏ quanh chữ REVEILLON 2026.</li>
   <li>Element 30–50cm, mỗi ô ~3cm, giống bên photobooth để đồng bộ.</li></ul>`,
   { explode: V(0.6, 0, 0), anchor: V(-3.45, 2.9, 2.5), view: V(1, 0.15, 0.25), minDist: 3.2 });
 {
@@ -1008,10 +1620,10 @@ const st6 = part(ST, 'st-ceiling', '6', 'Trang trí trần', `
     chain(V(-3.45, 2.95, 0.6), V(3.45, 2.95, 4.6), 0.3),
     chain(V(-3.45, 2.95, 4.6), V(3.45, 2.95, 0.6), 0.3),
     chain(V(-3.45, 2.95, 2.9), V(3.45, 2.95, 2.9), 0.25));
-  const discoMat = new THREE.MeshStandardMaterial({ color: '#ffffff', metalness: 1, roughness: 0.06, flatShading: true });
+  const discoMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: discoTexture(), metalness: 1, roughness: 0.08, flatShading: true });
   for (const [x, y, z, r] of [[-1.8, 2.5, 2.9, 0.17], [0.4, 2.55, 3.5, 0.2], [2.3, 2.45, 2.6, 0.15]]) {
     st6.group.add(rod(V(x, 3, z), V(x, y + r, z), 0.003, mat('#cccccc')));
-    const ball = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 3), discoMat);
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(r, 36, 18), discoMat);
     ball.position.set(x, y, z); ball.castShadow = true; st6.group.add(ball);
     anim((t, dt) => { ball.rotation.y += dt * 0.6; });
   }
@@ -1050,23 +1662,139 @@ const st7 = part(ST, 'st-hearts', '7', 'Dây treo tim pixel', `
   }
 }
 
-// 8 — dance floor (reference idea)
-const st8 = part(ST, 'st-floor', '8', 'Sàn ô màu (ý tưởng tham khảo)', `
-  <ul><li>Lấy ý từ ảnh "PARTY": sàn ô màu kiểu disco trước sân khấu. Không bắt buộc.</li>
-  <li><em>Gợi ý:</em> dán giấy màu hoặc decal lên sàn, mỗi ô 50cm.</li>
-  <li>Bật <b>Party</b> để xem hiệu ứng sáng.</li></ul>`,
-  { explode: V(0, 0, 0.8), view: V(0.3, 0.9, 1), anchor: V(1.75, 0.15, 3.75), minDist: 3 });
+// 8 — judges' table in front of the stage
+const st8 = part(ST, 'st-judges', '8', 'Bàn ban giám khảo', `
+  <ul><li>Bàn dài ~2,4m × 0,7m đặt giữa phòng, cách mép khu sân khấu ~1m, quay mặt về sân khấu, 3 ghế cho 3 giám khảo. Mặt trước bàn (phía sân khấu) phủ khăn đen, dán chữ pixel <b>GIAM KHAO</b>.</li>
+  <li>Trên bàn: bảng tên từng giám khảo, phiếu chấm điểm + bút, bảng điểm cầm tay, chai nước.</li>
+  <li>Mô phỏng một lượt (~20 giây): xem tiết mục và gật gù theo nhạc → cúi xuống ghi điểm → quay sang trao đổi với nhau → cùng giơ bảng điểm → vỗ tay.</li>
+  <li><em>Gợi ý thực tế:</em> giám khảo ngồi thấp nên không chắn tầm nhìn khán giả phía sau; nên có đèn bàn nhỏ để đọc phiếu khi tắt đèn; chuẩn bị sẵn phiếu điểm theo từng tiết mục.</li>
+  <li>Ẩn/hiện người bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
+  { explode: V(0, 0, 0.8), anchor: V(1.25, 1.35, 3.3), view: V(0.3, 0.45, -1), minDist: 2.8 });
 {
-  const fc = [PAL.P, PAL.Y, PAL.C, PAL.V, PAL.B, PAL.L];
-  const tiles = [];
-  for (let j = 0; j < 3; j++) for (let i = 0; i < 6; i++) {
-    const c = fc[(i + j * 2) % 6];
-    const m = new THREE.MeshStandardMaterial({ color: c, emissive: c, emissiveIntensity: 0.06, roughness: 0.35 });
-    const tile = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.012, 0.48), m);
-    tile.position.set(-1.25 + i * 0.5, 0.006, 2.5 + j * 0.5); tile.receiveShadow = true;
-    st8.group.add(tile); tiles.push(m);
+  const G = st8.group, TZ = 3.3, TY = 0.75, CZ = TZ + 0.62, JX = [-0.8, 0, 0.8];
+  const box = (w, h, d, m, x, y, z) => { const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); b.position.set(x, y, z); b.castShadow = true; b.receiveShadow = true; G.add(b); return b; };
+  const canvasTex = (w, h, draw) => {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = maxAniso;
+    const redraw = (...a) => { draw(c.getContext('2d'), ...a); tex.needsUpdate = true; };
+    return { tex, redraw };
+  };
+
+  // table: white top, black cloth skirt on the stage side and the ends, pixel sign facing the stage
+  const cloth = mat('#141418', { roughness: 0.92 });
+  box(2.4, 0.04, 0.72, mat('#f4f2ee', { roughness: 0.55 }), 0, TY - 0.02, TZ);
+  box(2.42, 0.7, 0.02, cloth, 0, 0.38, TZ - 0.37);
+  box(0.02, 0.7, 0.72, cloth, -1.21, 0.38, TZ); box(0.02, 0.7, 0.72, cloth, 1.21, 0.38, TZ);
+  for (const x of [-1.15, 1.15]) box(0.04, 0.73, 0.04, mat('#222226'), x, 0.365, TZ + 0.32);
+  const sign = pixelText('GIAM KHAO', ['Y', 'P', 'C', 'I', 'Y', 'P', 'C', 'I'], 0.022);
+  sign.position.set(0, 0.47, TZ - 0.385); sign.rotation.y = Math.PI; G.add(sign);
+
+  // chairs (seat top at 0.48)
+  const chairM = mat('#2a2a30', { roughness: 0.5 }), legM = mat('#9a9aa2', { metalness: 0.7, roughness: 0.3 });
+  for (const x of JX) {
+    box(0.46, 0.06, 0.44, chairM, x, 0.45, CZ);
+    box(0.46, 0.5, 0.05, chairM, x, 0.76, CZ + 0.22);
+    for (const [dx, dz] of [[-0.2, -0.18], [0.2, -0.18], [-0.2, 0.18], [0.2, 0.18]]) box(0.025, 0.44, 0.025, legM, x + dx, 0.22, CZ + dz);
   }
-  anim(t => tiles.forEach((m, i) => { m.emissiveIntensity = state.party ? (Math.sin(t * 3.2 + i * 1.9) > 0.25 ? 1.5 : 0.12) : 0.06; }));
+
+  // per judge: name tent, score sheet, pen, water bottle, hand-held score card
+  const bottleM = new THREE.MeshStandardMaterial({ color: '#dff1ff', transparent: true, opacity: 0.45, roughness: 0.05 });
+  const cards = [], pens = [];
+  JX.forEach((x, j) => {
+    const tent = canvasTex(256, 96, x2 => {
+      x2.fillStyle = '#ffffff'; x2.fillRect(0, 0, 256, 96);
+      x2.fillStyle = PAL.P; x2.fillRect(0, 0, 256, 14);
+      x2.fillStyle = '#16161a'; x2.textAlign = 'center'; x2.font = "700 34px 'Be Vietnam Pro', sans-serif";
+      x2.fillText('Giám khảo ' + (j + 1), 128, 66);
+    });
+    tent.redraw(); document.fonts?.ready.then(() => tent.redraw());
+    for (const sgn of [1, -1]) {
+      const leaf = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.083), new THREE.MeshStandardMaterial({ map: tent.tex, roughness: 0.7, side: THREE.DoubleSide }));
+      leaf.position.set(x, TY + 0.04, TZ - 0.2 + sgn * 0.012); leaf.rotation.set(-sgn * 0.28, sgn > 0 ? 0 : Math.PI, 0);   // stage-side leaf faces the stage
+      G.add(leaf);
+    }
+    const sheet = canvasTex(128, 180, x2 => {
+      x2.fillStyle = '#ffffff'; x2.fillRect(0, 0, 128, 180);
+      x2.fillStyle = '#16161a'; x2.font = "700 12px 'Be Vietnam Pro', sans-serif"; x2.fillText('PHIẾU CHẤM ĐIỂM', 10, 20);
+      x2.strokeStyle = '#b8bcc8'; x2.lineWidth = 1;
+      for (let i = 0; i < 9; i++) { x2.beginPath(); x2.moveTo(10, 40 + i * 15); x2.lineTo(118, 40 + i * 15); x2.stroke(); }
+      x2.strokeStyle = '#2c6fd1'; for (let i = 0; i < 4; i++) { x2.beginPath(); x2.moveTo(80, 36 + i * 15); x2.lineTo(100, 32 + i * 15); x2.stroke(); }
+    });
+    sheet.redraw(); document.fonts?.ready.then(() => sheet.redraw());
+    const paper = new THREE.Mesh(new THREE.PlaneGeometry(0.21, 0.297), new THREE.MeshStandardMaterial({ map: sheet.tex, roughness: 0.8 }));
+    paper.rotation.set(-Math.PI / 2, 0, Math.PI); paper.position.set(x + 0.02, TY + 0.002, TZ + 0.13); paper.receiveShadow = true;
+    G.add(paper);
+    const pen = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.004, 0.14, 8), mat('#16161a', { roughness: 0.4 }));
+    pen.geometry.translate(0, 0.07, 0);
+    G.add(pen); pens.push({ pen, rest: V(x + 0.12, TY + 0.006, TZ + 0.12) });
+    const bottle = new THREE.Group(); bottle.position.set(x - 0.3, TY, TZ - 0.04);
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.2, 16), bottleM); body.position.y = 0.1; bottle.add(body);
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.022, 12), mat(PAL.B)); cap.position.y = 0.21; bottle.add(cap);
+    G.add(bottle);
+    // score card on a short handle, number readable from both sides
+    const num = canvasTex(128, 128, (x2, n) => {
+      x2.fillStyle = '#ffffff'; x2.fillRect(0, 0, 128, 128);
+      x2.strokeStyle = PAL.P; x2.lineWidth = 8; x2.strokeRect(4, 4, 120, 120);
+      x2.fillStyle = '#16161a'; x2.textAlign = 'center'; x2.textBaseline = 'middle';
+      x2.font = (n >= 10 ? '44px' : '60px') + " 'Press Start 2P', monospace"; x2.fillText(String(n), 66, 70);
+    });
+    const card = new THREE.Group();
+    card.add(rod(V(0, 0, 0), V(0, 0.16, 0), 0.007, mat('#c49a6c', { roughness: 0.7 })));
+    for (const sgn of [1, -1]) {
+      const f = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshStandardMaterial({ map: num.tex, roughness: 0.6 }));
+      f.position.set(0, 0.26, sgn * 0.002); if (sgn < 0) f.rotation.y = Math.PI; card.add(f);
+    }
+    G.add(card);
+    cards.push({ card, num, shown: -1, rest: V(x + 0.3, TY + 0.004, TZ - 0.12) });
+  });
+
+  // three judges with their own rhythm
+  const R20 = 20, REST = [1.0, 0.95, 1.05], CARD = [-0.85, 0.4, 0.35];
+  const WRITE = t => [0.98 + 0.02 * Math.sin(t * 11), 1.0 + 0.06 * Math.cos(t * 9), 1.2];
+  const GESTURE = t => [0.95 + 0.12 * Math.sin(t * 2.6), 0.8, 1.3 + 0.25 * Math.sin(t * 3.4)];
+  const CLAP = t => [1.0, 1.15, 1.55, 0, 0.7 + 0.25 * Math.max(0, Math.sin(t * 14))];
+  const judges = [[1.75, 'm', ['#2d2d33', null, '#ffffff']], [1.62, 'f', ['#ffffff', '#22222a', '#3a3030']], [1.72, 'm', ['#3b4a7a', null, '#c9b8a8']]]
+    .map(([h, gender, outfit], j) => {
+      const sl = person(h);
+      sl.userData.gender = gender; sl.userData.outfit = outfit; sl.userData.seat = 0.48;
+      sl.position.set(JX[j], 0, CZ); sl.rotation.y = Math.PI;
+      G.add(sl);
+      return sl;
+    });
+  ST.extraPeople = judges;
+  const partner = [1, 0, 1];   // who each judge turns to in the discussion
+  judges.forEach((sl, j) => {
+    const w0 = 6 + j * 0.35;   // they start writing at slightly different moments
+    sl.userData.act = (t, nb, P) => {
+      const u = t % R20;
+      for (const [side, s] of [['left', 1], ['right', -1]]) { nb(side + 'UpperLeg').rotation.set(-1.5, 0, s * 0.06); nb(side + 'LowerLeg').rotation.set(1.45, 0, 0); }
+      P.arm(nb, 'R', track(u, [[0, () => REST], [w0, () => WRITE(t)], [10, () => REST], [13, () => CARD], [16, () => CLAP(t)], [18.2, () => REST]]));
+      const talks = j !== 2;
+      P.arm(nb, 'L', track(u, [[0, () => REST], [10, () => talks && j === 0 ? GESTURE(t) : REST], [13, () => REST], [16, () => CLAP(t)], [18.2, () => REST]]));
+      const yawTalk = talks ? headYaw(sl.position, sl.rotation.y, judges[partner[j]].position) : 0;
+      const [hx, hy] = track(u, [[0, () => [-0.05 + (j === 1 ? 0.06 * Math.sin(t * Math.PI * 2) : 0), 0.12 * Math.sin(t * 0.4 + j)]], [w0, () => [0.42, 0]],
+        [10, () => [0.05 + 0.05 * Math.sin(t * 4 + j), 0.85 * yawTalk]], [13, () => [-0.1, 0]], [18.2, () => [-0.05, 0.1 * Math.sin(t * 0.4 + j)]]]);
+      nb('head').rotation.set(hx, hy, 0);
+      nb('spine').rotation.x = u >= w0 && u < 10 ? 0.12 : 0.03;
+      if (talks && u >= 10 && u < 13) nb('chest')?.rotation.set(0.05, 0.3 * yawTalk, 0);
+    };
+  });
+
+  // props follow the hands: pens while writing, score cards while scoring
+  anim(t => {
+    const u = t % R20, round = Math.floor(t / R20);
+    judges.forEach((sl, j) => {
+      const P = pens[j], writing = u >= 6.35 + j * 0.35 && u < 9.8;
+      if (!(writing && holdProp(P.pen, sl, 'R', 0.6, 0.02))) { P.pen.visible = true; P.pen.position.copy(P.rest); P.pen.rotation.set(Math.PI / 2, 0, 0.4); }
+      const C = cards[j], score = [8, 9, 10, 7, 9][(round + j * 2) % 5];
+      if (C.shown !== score) { C.num.redraw(score); C.shown = score; }
+      if (u >= 13.3 && u < 16 && palmIn(G, sl, 'R')) {
+        holdProp(C.card, sl, 'R', 0, 0.04);
+        C.card.rotation.set(0, sl.rotation.y, 0);
+      } else { C.card.visible = true; C.card.position.copy(C.rest); C.card.rotation.set(Math.PI / 2, 0, 0); }   // lying flat on the table
+    });
+  });
+  document.fonts?.ready.then(() => cards.forEach(C => { C.shown = -1; }));
 }
 
 // 9 — projection screen for the game
@@ -1076,7 +1804,7 @@ const st10 = part(ST, 'st-screen', '9', 'Màn hình chiếu (game)', `
   <li><em>Lưu ý:</em> vì sân khấu không có bục, người đứng trước màn sẽ che phần dưới màn với khán giả phía sau. Nên treo màn cao hơn nếu trần cho phép, hoặc để người chơi đứng lệch sang hai bên.</li>
   <li>Máy chiếu treo trần phía khán giả, cách màn ~3,9m. Vùng sáng mờ là đường chiếu.</li>
   <li><em>Lưu ý:</em> đèn treo (3a–3c) và dây tim (7) nằm sát đường chiếu, cần kiểm tra thực tế để không đổ bóng lên màn.</li>
-  <li>Bật/tắt bằng nút <b>Màn chiếu</b>. Khi bật, chữ REV26 tự dời lên phía trên màn.</li>
+  <li>Bật/tắt bằng nút <b>Màn chiếu</b>. Khi bật, chữ REVEILLON 2026 tự dời lên phía trên màn. Khi có thí sinh đang hát, màn hiện "NOW SINGING #0x".</li>
   <li><em>Kích thước và vị trí là ước lượng; nếu dùng TV/màn LED hoặc màn có sẵn của quán thì cần đo lại.</em></li></ul>`,
   { explode: V(0, 0, 0.9), view: V(0, 0.08, 1), minDist: 3.4, anchor: V(-1.4, 2.45, 0.4) });
 let screenDim;
@@ -1099,9 +1827,12 @@ let screenDim;
     cx.fillStyle = '#7A00BA'; cx.fillRect(0, H - 34, W, 34);
     cx.fillStyle = '#FCBF06'; for (let i = 0; i < 20; i++) cx.fillRect(((i * 40 - t * 60) % (W + 40) + W + 40) % (W + 40) - 20, H - 22, 10, 10);
     cx.textAlign = 'center'; cx.textBaseline = 'middle';
-    cx.font = F(64); shadowText('REV26', W / 2, 118, '#FF387F');
-    cx.font = F(22); shadowText("LET'S PLAY", W / 2, 192, '#00FFDB');
-    if (Math.floor(t * 2) % 2 === 0) { cx.font = F(16); shadowText('PRESS START', W / 2, 258, '#ffffff'); }
+    cx.font = F(44); shadowText('REVEILLON', W / 2, 92, '#FF387F');
+    cx.font = F(40); shadowText('2026', W / 2, 150, '#FCBF06');
+    cx.font = F(20); shadowText("LET'S PLAY", W / 2, 205, '#00FFDB');
+    const now = singingNow && singingNow(t);
+    if (now) { cx.font = F(16); shadowText('NOW SINGING ' + now, W / 2, 262, Math.floor(t * 2) % 2 ? '#ffffff' : '#FCBF06'); }
+    else if (Math.floor(t * 2) % 2 === 0) { cx.font = F(16); shadowText('PRESS START', W / 2, 262, '#ffffff'); }
     cx.textAlign = 'left'; cx.font = F(12); shadowText('SCORE 2026', 18, 26, '#FCBF06');
     [0, 1, 2].forEach(i => drawHeart(W - 120 + i * 34, 14, '#e8213a'));
     tex.needsUpdate = true;
@@ -1132,6 +1863,198 @@ let screenDim;
   st10.group.add(border, surf, roller, ...cables, proj, beam);
   screenDim = dim(ST, st10.group, V(-SW / 2, 0.92, z + 0.02), V(SW / 2, 0.92, z + 0.02), '≈2,4m × 1,35m (16:9)');
 }
+// 10 — contestants singing on stage, one act at a time (in step with the judges' 20-second round)
+const st11 = part(ST, 'st-singers', '10', 'Thí sinh biểu diễn (ca hát)', `
+  <ul><li>Mô phỏng phần thi hát: 3 thí sinh lần lượt lên sân khấu, mỗi tiết mục ~20 giây trong mô hình. Thí sinh đi ra giữa → hát (cầm micro, đung đưa theo nhạc, lúc đặt tay lên ngực, lúc giơ tay lên nốt cao; nốt nhạc bay lên, đèn spot bám theo) → cúi chào → đứng chờ ban giám khảo giơ điểm (nhảy lên vui mừng khi có điểm) → đi vào cánh gà, thí sinh tiếp theo ra.</li>
+  <li>Thí sinh chờ đứng ở cánh trái sân khấu, cầm sẵn micro, nhún theo nhạc và nhìn bạn đang hát.</li>
+  <li>Âm thanh: 2 loa monitor đặt ở mép trước sân khấu quay vào thí sinh, 2 loa PA trên chân loa ở hai bên.</li>
+  <li>Màn chiếu hiện "NOW SINGING #0x" theo thí sinh đang hát. Ban giám khảo (mục 8) chấm theo đúng nhịp tiết mục: xem → ghi điểm → trao đổi → giơ điểm → vỗ tay.</li>
+  <li><em>Gợi ý thực tế:</em> 2 micro không dây (1 đang dùng, 1 chờ); dán điểm đứng giữa sân khấu; khu chờ ở cánh gà không chắn màn chiếu; có người giữ nhạc nền và gọi tên thí sinh.</li>
+  <li>Ẩn/hiện người bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
+  { explode: V(0, 0, 0.5), anchor: V(-2.85, 2.15, 1.25), view: V(0.15, 0.3, 1), minDist: 4.2 });
+{
+  const G = st11.group, CENTER = V(0, 0, 1.05);
+  // sound: monitor wedges at the front edge facing the singer, PA speakers on stands at the sides
+  const blk = mat('#141416', { roughness: 0.5 }), grill = mat('#2c2c31', { roughness: 0.9 }), metal = mat('#9a9aa2', { metalness: 0.7, roughness: 0.3 });
+  for (const sx of [-1, 1]) {
+    const wedge = new THREE.Group(); wedge.position.set(sx * 0.85, 0, 2.0); wedge.rotation.y = sx * 0.3;
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.3, 0.4), blk); body.position.y = 0.16; body.rotation.x = 0.5; body.castShadow = true;
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.44, 0.24), grill); face.position.set(0, 0, -0.201); face.rotation.y = Math.PI;   // tilted up towards the singer with the body
+    body.add(face); wedge.add(body); G.add(wedge);
+    const pa = new THREE.Group(); pa.position.set(sx * 2.4, 0, 0.3); pa.rotation.y = -sx * 0.25;
+    pa.add(rod(V(0, 0, 0), V(0, 1.3, 0), 0.018, metal));
+    for (let i = 0; i < 3; i++) { const a = i * 2.094; pa.add(rod(V(0, 0.45, 0), V(Math.cos(a) * 0.35, 0, Math.sin(a) * 0.35), 0.012, metal)); }
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.62, 0.34), blk); box.position.y = 1.6; box.castShadow = true;
+    const gr = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.56), grill); gr.position.set(0, 1.6, 0.171);
+    pa.add(box, gr); G.add(pa);
+  }
+
+  // three contestants; the ones not singing wait in the left wing
+  const CONTESTANTS = [[1.62, 'f', ['#ff4f8b', '#22222a', '#ffffff']], [1.76, 'm', ['#ffffff', null, '#ffffff']], [1.6, 'f', ['#b48cff', '#efe9de', '#5a4a46']]];
+  const st = t => { const k = Math.floor((t + 1.8) / 20); return { k, v: t + 1.8 - k * 20, perf: ((k % 3) + 3) % 3 }; };
+  singingNow = t => { const S = st(t); return S.v > 2.1 && S.v < 11.3 ? '#0' + (S.perf + 1) : null; };
+  const MIC_UP = [0.95, 1.2, 2.2, 0, -1.45], MIC_DOWN = [1.15, 0.4, 1.5], REST = [1.22, -0.1, 0.25], CLASP = [1.1, 0.95, 1.7, 0, 0.6], CHEER = [-1.1, 0.2, 0.3];
+  const singers = CONTESTANTS.map(([h, gender, outfit], i) => {
+    const sl = person(h);
+    sl.userData.gender = gender; sl.userData.outfit = outfit;
+    const home = V(-2.85, 0, 0.75 + 0.5 * i);
+    sl.position.copy(home); sl.rotation.y = Math.PI / 2;
+    sl.userData.home = home; sl.userData.walk = { ph: 0, amt: 0 };
+    G.add(sl);
+    return sl;
+  });
+  ST.extraPeople = [...(ST.extraPeople || []), ...singers];
+  singers.forEach((sl, i) => {
+    sl.userData.act = (t, nb, P) => {
+      const S = st(t), w = sl.userData.walk, beat = t * Math.PI * 2 * 1.6;
+      let hop = 0;
+      if (w.amt > 0.01) {
+        P.walk(nb, w.ph, w.amt);
+        P.arm(nb, 'R', MIC_DOWN); P.arm(nb, 'L', [1.25, -0.3 * Math.sin(w.ph) * w.amt, 0.35]);
+      } else if (S.perf !== i) {                                                   // waiting in the wings
+        P.arm(nb, 'R', MIC_DOWN); P.arm(nb, 'L', REST);
+        nb('head').rotation.set(0.04 + 0.04 * Math.sin(beat + i), headYaw(sl.position, sl.rotation.y, singers[S.perf].position) * 0.8, 0);
+        for (const side of ['left', 'right']) nb(side + 'LowerLeg').rotation.x = 0.06 * (1 + Math.sin(beat + i));
+      } else if (S.v < 11.3) {                                                     // singing
+        const v = S.v, high = v > 8.4 && v < 10.2;
+        P.arm(nb, 'R', MIC_UP);
+        P.arm(nb, 'L', track(v, [[0, () => REST], [3.2, () => [0.45 + 0.15 * Math.sin(t * 1.3), 0.9, 0.35]], [6.0, () => [1.0, 1.1, 1.9, 0, 0.6]],
+          [8.4, () => [-0.25, 0.55, 0.3]], [10.2, () => REST]]));
+        nb('hips').rotation.z = 0.06 * Math.sin(beat / 2);
+        nb('spine').rotation.y = 0.12 * Math.sin(beat / 4);
+        nb('head').rotation.set(high ? -0.18 : 0.02 + 0.04 * Math.sin(beat), 0.15 * Math.sin(beat / 4), 0.08 * Math.sin(beat / 2));
+        for (const side of ['left', 'right']) nb(side + 'LowerLeg').rotation.x = 0.08 * (1 + Math.sin(beat));
+      } else if (S.v < 12.3) {                                                     // bow
+        const k = Math.sin(Math.PI * (S.v - 11.3));
+        nb('spine').rotation.x = 0.55 * k; nb('head').rotation.x = 0.25 * k;
+        P.arm(nb, 'R', POSE.mix(MIC_UP, [1.1, 0.6, 1.3], k)); P.arm(nb, 'L', [1.1, 0.6, 1.3]);
+      } else {                                                                     // waiting for the scores, then celebrating
+        const cheer = S.v > 15.1 && S.v < 16.8;
+        const k = cheer ? Math.sin(Math.PI * (S.v - 15.1) / 1.7) : 0;
+        P.arm(nb, 'R', POSE.mix(CLASP, CHEER, k)); P.arm(nb, 'L', POSE.mix(CLASP, CHEER, k));
+        nb('head').rotation.set(0.12 - 0.25 * k, 0.1 * Math.sin(t * 2), 0);
+        hop = cheer ? 0.09 * Math.abs(Math.sin((S.v - 15.1) * 7)) : 0;
+      }
+      if (sl.userData.entry) sl.children[0].position.y = hop;
+    };
+  });
+
+  // microphones, music notes, follow spot
+  const mics = singers.map(() => {
+    const m = new THREE.Group();
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.013, 0.17, 12), mat('#18181b', { roughness: 0.35 })); handle.position.y = 0.085;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.028, 16, 12), mat('#c9ccd2', { metalness: 0.8, roughness: 0.35 })); head.position.y = 0.19;
+    m.add(handle, head); m.traverse(o => { if (o.isMesh) o.castShadow = true; }); G.add(m);
+    return m;
+  });
+  const noteTex = ['♪', '♫'].map(ch => {
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.font = 'bold 52px serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(ch, 32, 34);
+    const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; return tx;
+  });
+  const notes = [PAL.Y, PAL.P, PAL.C, PAL.L, PAL.I, PAL.Y].map((col, j) => {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: noteTex[j % 2], color: col, transparent: true, depthWrite: false }));
+    sp.scale.setScalar(0.16); G.add(sp); return sp;
+  });
+  const spot = new THREE.SpotLight('#fff1dd', 0, 9, 0.28, 0.6, 1.4);
+  spot.position.set(0.6, 2.95, 3.0); G.add(spot, spot.target);
+
+  anim((t, dt) => {
+    const S = st(t);
+    singers.forEach((sl, i) => {
+      const w = sl.userData.walk, home = sl.userData.home, active = S.perf === i;
+      let face = Math.PI / 2, moving = null;
+      if (active && S.v < 1.8) moving = { a: 0, b: 1.8, pts: [home, V(-1.6, 0, 1.45), CENTER] };
+      else if (active && S.v >= 18) moving = { a: 18, b: 20, pts: [CENTER, V(-1.6, 0, 1.45), home] };
+      if (moving) {
+        const k = (S.v - moving.a) / (moving.b - moving.a), r = along(moving.pts, 0.5 * k + 0.5 * smooth(k));
+        sl.position.copy(r.p); face = Math.atan2(r.dir.x, r.dir.z);
+        w.amt = Math.min(1, (S.v - moving.a) / 0.3, (moving.b - S.v) / 0.3); w.ph = (S.v - moving.a) * Math.PI * 2 * 1.9;
+      } else {
+        w.amt = 0;
+        if (active) { sl.position.copy(CENTER); face = 0; } else sl.position.copy(home);
+      }
+      sl.rotation.y = angLerp(sl.rotation.y, face, Math.min(1, dt * 9));
+      const singing = active && S.v > 2.1 && S.v < 11.3;
+      if (!holdProp(mics[i], sl, 'R', singing ? 0.95 : 0.15, 0.05)) mics[i].visible = false;
+    });
+    const P = singers[S.perf].position, singing = S.v > 2.1 && S.v < 11.3;
+    spot.target.position.lerp(V(P.x, 1.0, P.z), 0.15);
+    spot.intensity = state.people ? (singing ? 45 : 20) : 0;
+    notes.forEach((sp, j) => {
+      const q = (t * 0.45 + j / notes.length) % 1;
+      sp.visible = singing && state.people;
+      sp.position.set(P.x + 0.25 * Math.sin(j * 2.1 + q * 4), 1.7 + q * 1.0, P.z + 0.1 * Math.cos(j * 1.7));
+      sp.material.opacity = Math.sin(Math.PI * q) * 0.95;
+    });
+  });
+}
+// 11 — fixed bench along the stage's left wall: draped like Pac-Man ghosts with big eyes, balloons on the seat
+const st12 = part(ST, 'st-bench', '11', 'Dãy ghế cố định — trang trí mắt + bong bóng', `
+  <ul><li>Dãy ghế băng cố định dọc tường bên trái khu sân khấu (~2,5m). Ghế này <b>không dùng để ngồi</b>, chỉ để trang trí.</li>
+  <li>Ghế được phủ vải chia 3 đoạn, màu như các con ma Pac-Man (hồng nhạt, cam đỏ, xanh cyan), mép vải cắt lượn sóng như chân ma. Mỗi đoạn dán một đôi <b>mắt to cố định</b> (lòng trắng + con ngươi đen nhìn sang bên, không đảo) giống ảnh tham khảo bàn phủ vải có mắt.</li>
+  <li><b>Bong bóng chỉ đặt trên mặt ghế</b>: mỗi đoạn một đống bóng nhiều màu (vài quả bạc). Tường phía trên không treo bóng, không có bóng bay lơ lửng.</li>
+  <li><em>Gợi ý thực tế:</em> vải phủ dùng khăn trải bàn nỉ/felt hoặc vải thun, cắt mép lượn sóng; mắt cắt từ formex/giấy cứng (lòng trắng Ø~18cm, con ngươi Ø~8cm) dán băng keo 2 mặt; bóng trên ghế cố định nhẹ bằng băng dính để không lăn.</li></ul>`,
+  { explode: V(0.6, 0, 0), anchor: V(-3.2, 2.3, 3.55), view: V(1, 0.35, 0.3), minDist: 3.6 });
+{
+  const G = st12.group, X = -3.5, Z0 = 2.3, Z1 = 4.85, L = Z1 - Z0, SEC = 3, SL = L / SEC;
+  const FRONT = X + 0.26 + 0.245, SEAT = 0.41;
+  // the bench underneath (only the base shows below the cloth)
+  { const o = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.3, L), mat('#3a2a20')); o.position.set(X + 0.26, 0.15, (Z0 + Z1) / 2); G.add(o); }
+  // ghost drape: one cloth section per ghost colour, wavy hem, soft vertical folds
+  const GHOSTS = ['#f6c3d6', '#ff5a36', '#2fd0e8'];
+  const skirtGeo = (() => {
+    const g = new THREE.PlaneGeometry(SL - 0.02, SEAT, 30, 8), P = g.attributes.position;
+    for (let i = 0; i < P.count; i++) {
+      const x = P.getX(i), y = P.getY(i), k = (y + SEAT / 2) / SEAT;               // k: 0 at the hem, 1 at the seat
+      const hem = (1 - k) * 0.06 * (1 - Math.abs(Math.sin((x / (SL - 0.02) + 0.5) * Math.PI * 3)));   // three ghost "feet"
+      P.setXYZ(i, x, y + hem, 0.012 * Math.sin(x * 38) * (1 - 0.6 * k));
+    }
+    g.computeVertexNormals(); g.translate(0, SEAT / 2, 0);
+    return g;
+  })();
+  const eyeWhite = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.6 }), eyePupil = new THREE.MeshStandardMaterial({ color: '#111114', roughness: 0.4 });
+  const whiteGeo = new THREE.CircleGeometry(0.085, 32); whiteGeo.scale(1, 1.25, 1);
+  const pupilGeo = new THREE.CircleGeometry(0.042, 24);
+  GHOSTS.forEach((col, i) => {
+    const cloth = new THREE.MeshStandardMaterial({ color: col, roughness: 0.92, side: THREE.DoubleSide });
+    const zc = Z0 + SL * (i + 0.5);
+    const skirt = new THREE.Mesh(skirtGeo, cloth); skirt.position.set(FRONT, 0, zc); skirt.rotation.y = Math.PI / 2; skirt.castShadow = skirt.receiveShadow = true;
+    const top = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.06, SL - 0.02), cloth); top.position.set(X + 0.26, SEAT + 0.01, zc); top.receiveShadow = true;
+    const back = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.52, SL - 0.02), cloth); back.position.set(X + 0.06, SEAT + 0.27, zc); back.castShadow = true;
+    G.add(skirt, top, back);
+    // a pair of big eyes on the front of each section, pupils looking sideways
+    for (const dz of [-0.11, 0.11]) {
+      const w = new THREE.Mesh(whiteGeo, eyeWhite); w.position.set(FRONT + 0.02, 0.24, zc + dz); w.rotation.y = Math.PI / 2;
+      const pu = new THREE.Mesh(pupilGeo, eyePupil); pu.rotation.y = Math.PI / 2;
+      pu.position.set(FRONT + 0.024, 0.21, zc + dz - 0.035);   // fixed pupils (printed eyes), looking sideways towards the stage
+      G.add(w, pu);
+    }
+  });
+
+  // balloons resting on the seat only (glossy latex, a few silver foil)
+  const COLS = [PAL.P, PAL.Y, PAL.C, PAL.V, PAL.I, '#ffffff', PAL.B];
+  const latex = COLS.map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.25, metalness: 0.05 }));
+  const foil = new THREE.MeshStandardMaterial({ color: '#e9e9f0', metalness: 1, roughness: 0.18 });
+  const ballGeo = new THREE.SphereGeometry(1, 20, 14); ballGeo.scale(1, 1.14, 1);
+  const knotGeo = new THREE.ConeGeometry(0.12, 0.2, 8); knotGeo.translate(0, -1.2, 0);
+  const ball = (m, r, pos, rx = 0, rz = 0) => {
+    const b = new THREE.Group(); b.position.copy(pos); b.rotation.set(rx, 0, rz);
+    const s1 = new THREE.Mesh(ballGeo, m), s2 = new THREE.Mesh(knotGeo, m);
+    s1.scale.setScalar(r); s2.scale.setScalar(r); s1.castShadow = true; b.add(s1, s2); G.add(b); return b;
+  };
+  const top = SEAT + 0.04;
+  for (let sec = 0; sec < SEC; sec++) {
+    const zc = Z0 + SL * (sec + 0.5);
+    // bottom row lying on the seat, a second row on top
+    [[-0.06, -0.24, 0.13], [0.07, -0.05, 0.14], [-0.04, 0.15, 0.12], [0.08, 0.3, 0.11], [0.0, 0.05, 0.12, 1], [-0.02, -0.16, 0.11, 1], [0.04, 0.24, 0.1, 1]]
+      .forEach(([dx, dz, r, row], i) => {
+        const m = (sec * 3 + i) % 6 === 4 ? foil : latex[(sec * 2 + i) % COLS.length];
+        const y = top + r * 1.05 + (row ? 0.17 : 0);
+        ball(m, r, V(X + 0.28 + dx, y, zc + dz), 0.9 + i * 0.4, (i % 2 ? 1 : -1) * 1.2);   // lying on their sides
+      });
+  }
+}
 finalize(ST);
 
 /* ================================================================ AREA 0 — OVERALL (V-shaped plan from the sketch) */
@@ -1161,23 +2084,27 @@ const OV = newArea('overall', {
 });
 {
   const shape = new THREE.Shape(POLY.map(p => new THREE.Vector2(p.x, -p.z)));
-  const floor = new THREE.Mesh(new THREE.ShapeGeometry(shape), mat('#4a3426', { roughness: 0.85, side: THREE.DoubleSide }));
+  const floor = new THREE.Mesh(tileUV(new THREE.ShapeGeometry(shape), 1, 1, FLOOR_TILE), SURF.floor());   // shape UVs are already in metres
   floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true;
   OV.group.add(floor);
-  const wallM = new THREE.MeshStandardMaterial({ color: '#d9cdbb', roughness: 0.9 });
-  const woodM = new THREE.MeshStandardMaterial({ color: '#6e4a30', roughness: 0.7 });
-  const greyM = new THREE.MeshStandardMaterial({ color: '#8b8f96', roughness: 0.95 });
+  const wallM = SURF.creamWall(), woodM = SURF.wainscot(), greyM = SURF.greyWall();
   POLY.forEach((a, i) => {
     const b = POLY[(i + 1) % POLY.length];
     const d = new THREE.Vector3().subVectors(b, a), len = d.length(), mid = a.clone().lerp(b, 0.5);
     const n = V(-d.z, 0, d.x).normalize();
     if (!inPoly(mid.x + n.x * 0.2, mid.z + n.z * 0.2)) n.negate();
     const ry = Math.atan2(n.x, n.z), grey = i === 2;   // edge 2 = end wall of the right arm = grey photobooth wall
-    const w = new THREE.Mesh(new THREE.PlaneGeometry(len, 3), grey ? greyM : wallM);
-    w.position.set(mid.x, 1.5, mid.z); w.rotation.y = ry; w.receiveShadow = true; OV.group.add(w);
-    if (!grey) {
-      const ws = new THREE.Mesh(new THREE.PlaneGeometry(len, 1), woodM);
-      ws.position.set(mid.x + n.x * 0.004, 0.5, mid.z + n.z * 0.004); ws.rotation.y = ry; ws.receiveShadow = true; OV.group.add(ws);
+    // edge 0 is the entrance wall: leave a 1.6m × 2.2m doorway in the middle so people can walk through
+    const pieces = i === 0 ? [[-len / 2, -0.8, 0, 3], [0.8, len / 2, 0, 3], [-0.8, 0.8, 2.2, 3]] : [[-len / 2, len / 2, 0, 3]];
+    const dirU = d.clone().normalize();
+    for (const [u0, u1, y0, y1] of pieces) {
+      const pw = u1 - u0, ph = y1 - y0, c = mid.clone().addScaledVector(dirU, (u0 + u1) / 2);
+      const w = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(pw, ph), pw, ph, WALL_TILE), grey ? greyM : wallM);
+      w.position.set(c.x, (y0 + y1) / 2, c.z); w.rotation.y = ry; w.receiveShadow = true; OV.group.add(w);
+      if (!grey && y0 < 1) {
+        const ws = new THREE.Mesh(tileUV(new THREE.PlaneGeometry(pw, 1), pw, 1, WOOD_TILE), woodM);
+        ws.position.set(c.x + n.x * 0.004, 0.5, c.z + n.z * 0.004); ws.rotation.y = ry; ws.receiveShadow = true; OV.group.add(ws);
+      }
     }
   });
   OV.group.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(POLY.map(p => p.clone().setY(3))),
@@ -1193,15 +2120,27 @@ const OV = newArea('overall', {
 const ov1 = part(OV, 'ov-door', '1', 'Cửa vào & cổng check-in', `
   <ul><li>Cửa vào ở đáy chữ V, theo sơ đồ.</li>
   <li>Bảng có ghi "Cổng check-in" nhưng chưa có thiết kế. Mô hình dựng tạm một cổng pixel ngay sau cửa, có chữ <b>CHECK IN</b> và element cùng bộ. <em>(gợi ý)</em></li>
+  <li>Trong lúc sự kiện diễn ra, hai cánh cửa mở sẵn vào trong; bên ngoài có thềm và thảm chùi chân.</li>
   <li><em>Ước lượng: cửa ~1,6m; cổng ~2,4m × 2,8m.</em></li></ul>`,
   { view: V(0, 0.45, 1), minDist: 4.5 });
 {
   const g = ov1.group;
-  const frame = new THREE.Mesh(new THREE.BoxGeometry(1.8, 2.3, 0.04), mat('#1c1511')); frame.position.set(0, 1.15, -1.52);
-  const door = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.2, 0.06), mat('#3b2a1e', { roughness: 0.5 })); door.position.set(0, 1.1, -1.54);
-  const split = new THREE.Mesh(new THREE.BoxGeometry(0.02, 2.2, 0.07), mat('#111111')); split.position.set(0, 1.1, -1.545);
+  // door frame around the opening, both leaves held open inwards during the event
+  const fm = mat('#1c1511');
+  for (const x of [-0.85, 0.85]) { const j = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.25, 0.16), fm); j.position.set(x, 1.125, -1.5); j.castShadow = true; g.add(j); }
+  const head = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.1, 0.16), fm); head.position.set(0, 2.25, -1.5); g.add(head);
+  const leafM = mat('#3b2a1e', { roughness: 0.5 }), knobM = mat('#c9a24a', { metalness: 0.9, roughness: 0.3 });
+  for (const sx of [-1, 1]) {
+    const hinge = new THREE.Group(); hinge.position.set(sx * 0.79, 1.1, -1.56); hinge.rotation.y = -sx * 1.35;
+    const leaf = new THREE.Mesh(new THREE.BoxGeometry(0.78, 2.18, 0.05), leafM); leaf.position.x = -sx * 0.39; leaf.castShadow = true;
+    const knob = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 8), knobM); knob.position.set(-sx * 0.7, 0, 0.04);
+    hinge.add(leaf, knob); g.add(hinge);
+  }
   const rug = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.012, 0.8), mat(PAL.V, { roughness: 0.9 })); rug.position.set(0, 0.006, -2.0);
-  g.add(frame, door, split, rug);
+  // porch outside the door, with a welcome mat
+  const porch = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.08, 2.4), mat('#5f6066', { roughness: 0.85 })); porch.position.set(0, -0.04, -0.3); porch.receiveShadow = true;
+  const mat2 = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.012, 0.6), mat('#2a2a2e', { roughness: 0.95 })); mat2.position.set(0, 0.006, -1.1);
+  g.add(rug, porch, mat2);
   const gm = mat(PAL.N, { roughness: 0.5 }), gz = -2.55;
   for (const x of [-1.1, 1.1]) { const pl = new THREE.Mesh(new THREE.BoxGeometry(0.25, 2.5, 0.25), gm); pl.position.set(x, 1.25, gz); pl.castShadow = true; g.add(pl); }
   const beam = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.36, 0.25), gm); beam.position.set(0, 2.68, gz); beam.castShadow = true; g.add(beam);
@@ -1214,7 +2153,8 @@ const ov1 = part(OV, 'ov-door', '1', 'Cửa vào & cổng check-in', `
 const ov2 = part(OV, 'ov-checkin', '2', 'Bàn check-in & thùng thư năm sau', `
   <ul><li>Bàn check-in ở đầu nhánh phải, ngay cạnh cửa, theo sơ đồ.</li>
   <li>Trên bàn có thùng thư theo mục "Check-in và thùng thư cho năm sau" trong danh sách trang trí.</li>
-  <li><em>Gợi ý:</em> nối với ý tưởng "A Letter to My Future Self" của Hân: khách viết thư lúc check-in rồi mở vào Reveillon 2027.</li></ul>`,
+  <li><em>Gợi ý:</em> nối với ý tưởng "A Letter to My Future Self" của Hân: khách viết thư lúc check-in rồi mở vào Reveillon 2027.</li>
+  <li>Bàn kiêm luôn <b>bàn viết thư gửi tương lai</b>: có giấy viết thư, cốc bút, và 1 bạn staff trông bàn (xem mục 14).</li></ul>`,
   { view: V(-0.2, 0.8, 1), minDist: 3 });
 {
   const g = new THREE.Group(); g.position.copy(atR(4.0, 0.7)); g.rotation.y = -3 * Math.PI / 4; ov2.group.add(g);
@@ -1252,7 +2192,7 @@ const ov3 = part(OV, 'ov-bar', '3', 'Quầy bar', `
     mk(ring(1.68, 2.4, A0 - 0.03, A1 + 0.03), 0.05, mat('#1b1b20', { roughness: 0.3, metalness: 0.3 }), 1.02),
     mk(ring(2.3, 2.315, A0, A1), 0.03, new THREE.MeshStandardMaterial({ color: PAL.P, emissive: PAL.P, emissiveIntensity: 1.2 }), 0.12));
   for (const a of [-0.8, -0.3, 0.3, 0.8]) {
-    const x = IC.x + Math.sin(a) * 2.75, z = IC.z + Math.cos(a) * 2.75;
+    const x = IC.x + Math.sin(a) * 2.9, z = IC.z + Math.cos(a) * 2.9;   // far enough out for knees under the overhang
     const seat = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.06, 16), mat('#222222')); seat.position.set(x, 0.75, z); seat.castShadow = true;
     const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.75, 8), mat('#888888', { metalness: 0.6 })); leg.position.set(x, 0.375, z);
     ov3.group.add(seat, leg);
@@ -1290,7 +2230,8 @@ const ov4 = part(OV, 'ov-store', '4', 'Phòng cất bàn ghế + đồ', `
 // 5 — standing areas
 const ov5 = part(OV, 'ov-salle', '5', 'Khu salle (đứng + di chuyển)', `
   <ul><li>Sơ đồ có hai vùng "khu vực salle để đứng + di chuyển": phần lớn nhánh trái (trước sân khấu) và lối giữa nhánh phải (giữa dãy bàn và dãy ghế).</li>
-  <li>Người mẫu chỉ để thấy mật độ. Ẩn/hiện bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
+  <li>Mô phỏng không khí lễ hội: khách đứng thành từng nhóm 2–4 người nói chuyện, cầm bia (cốc hoặc chai), thay nhau kể chuyện, quay sang nhìn người đang nói, cười và nhấp bia. Thỉnh thoảng cả nhóm cụng ly "Dô!". Một cặp đang nhảy gần sân khấu.</li>
+  <li>Ẩn/hiện bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
   { anchor: atL(8, 3.5, 2.2), view: V(0.3, 1.2, 1), minDist: 9 });
 {
   const zone = pts => {
@@ -1303,9 +2244,47 @@ const ov5 = part(OV, 'ov-salle', '5', 'Khu salle (đứng + di chuyển)', `
   zone([atL(5.3, 0.3, 0.012), atL(10.8, 0.3, 0.012), atL(10.8, 6.7, 0.012), atL(5.3, 6.7, 0.012)]);
   zone([atR(7.4, 0.8, 0.012), atR(12.9, 0.8, 0.012), atR(12.9, 4.1, 0.012), atR(7.4, 4.1, 0.012)]);
   const crowd = new THREE.Group(); ov5.group.add(crowd); OV.peopleGroup = crowd;
-  const spots = [[6, 2], [6.8, 4.5], [7.5, 1.5], [8.6, 3.2], [9.4, 5.6], [10.2, 2.4], [7.9, 6.0], [9.8, 4.2]].map(([s, n]) => atL(s, n))
-    .concat([[8.5, 2.3], [10, 1.6], [11.5, 3.0]].map(([s, n]) => atR(s, n)));
-  spots.forEach(p => { const h = person(1.55 + rand() * 0.25); h.position.copy(p); h.rotation.y = rand() * 6.28; crowd.add(h); });
+  // people stand in small circles talking over a beer; one circle toasts now and then, one pair dances
+  const CLUSTERS = [
+    { c: atL(6.2, 2.4), n: 3, r: 0.6, toast: 0 },
+    { c: atL(8.5, 4.6), n: 4, r: 0.66, toast: 7 },
+    { c: atL(9.7, 1.8), n: 2, r: 0.48, dance: true },
+    { c: atL(7.2, 6.0), n: 2, r: 0.5 },
+    { c: atR(10.0, 2.4), n: 3, r: 0.6, toast: 13 },
+  ];
+  const beers = [];
+  let idx = 0;
+  CLUSTERS.forEach((K, ci) => {
+    const members = [];
+    for (let j = 0; j < K.n; j++, idx++) {
+      const male = idx % 2 === 0, h = male ? 1.72 + (idx % 3) * 0.04 : 1.57 + (idx % 3) * 0.04;
+      const sl = person(h);
+      sl.userData.gender = male ? 'm' : 'f';
+      const a = ci * 0.9 + j * Math.PI * 2 / K.n;
+      sl.position.copy(K.c).add(V(Math.sin(a) * K.r, 0, Math.cos(a) * K.r));
+      sl.rotation.y = Math.atan2(K.c.x - sl.position.x, K.c.z - sl.position.z);
+      crowd.add(sl); members.push(sl);
+    }
+    members.forEach((sl, j) => {
+      if (K.dance) {
+        // dancing to the beat (~120 bpm): knees bounce, one arm up, hips sway
+        sl.userData.act = (t, nb, P) => {
+          const w = t * Math.PI * 4 + j, b = (1 - Math.cos(w)) / 2;
+          for (const side of ['left', 'right']) { nb(side + 'UpperLeg').rotation.x = -0.3 * b; nb(side + 'LowerLeg').rotation.x = 0.6 * b; }
+          nb('hips').rotation.z = 0.09 * Math.sin(w / 2);
+          P.arm(nb, j ? 'L' : 'R', [-0.9 + 0.25 * Math.sin(w), 0.25, 0.5]);
+          P.arm(nb, j ? 'R' : 'L', [0.9, 0.55, 1.6 + 0.2 * Math.sin(w)]);
+          nb('head').rotation.set(0.08 * Math.sin(w), 0.5 * headYaw(sl.position, sl.rotation.y, members[1 - j].position), 0.06 * Math.sin(w / 2));
+          if (sl.userData.entry) sl.children[0].position.y = -0.045 * b;
+        };
+      } else {
+        sl.userData.act = chatAct(sl, members, j, ci * 1.3, { toast: K.toast });
+        const beer = makeBeer(j % 2 ? 'bottle' : 'mug', idx + j);
+        crowd.add(beer); beers.push([beer, sl]);
+      }
+    });
+  });
+  anim(() => { for (const [beer, sl] of beers) holdProp(beer, sl, 'R', 0.95 * (sl.userData.sip || 0)); });
 }
 
 // 6 — fixed tables along the inner wall of the right arm
@@ -1345,7 +2324,7 @@ const ov7 = part(OV, 'ov-bench', '7', 'Ghế ngồi cố định', `
 
 // 8 — stage area (the real stage-tab parts are mounted here when this tab is open)
 const ov8 = part(OV, 'ov-stage', '8', 'Khu sân khấu', `
-  <ul><li>Toàn bộ trang trí của tab <b>② Phía sân khấu</b> nằm ở cuối nhánh trái: chữ REV26, màn chiếu, đèn, element trên tường, trần, dây tim, sàn ô màu.</li>
+  <ul><li>Toàn bộ trang trí của tab <b>② Phía sân khấu</b> nằm ở cuối nhánh trái: chữ REVEILLON 2026, thí sinh biểu diễn, màn chiếu, đèn, element trên tường, trần, dây tim, bàn ban giám khảo.</li>
   <li>Nút <b>Màn chiếu</b> dùng được ở tab này.</li>
   <li>Khán giả đứng dọc nhánh trái, nên người đứng gần bar sẽ cách màn chiếu ~10m <em>(ước lượng)</em>.</li>
   <li>Mở tab ② để xem chi tiết từng phần.</li></ul>`,
@@ -1427,7 +2406,7 @@ function buildSpam(seed) {
     ['ghost', { X: PAL.C }], ['ghost', { X: PAL.O }], ['star', { X: PAL.Y }], ['controller', {}], ['coin', {}],
     ['play', { X: PAL.C }], ['pause', { X: PAL.V }], ['envelope', { X: '#ffffff' }]];
   const TXT = [['GAME OVER', ['R']], ['NEXT LEVEL', ['Y', 'P', 'C', 'B', 'V', 'O', 'L']], ['LEVEL UP', ['L', 'Y']],
-    ["LET'S PLAY", ['P', 'Y', 'C', 'B', 'V', 'O', 'L']], ['REV26', ['P', 'Y', 'C', 'B', 'V']]];
+    ["LET'S PLAY", ['P', 'Y', 'C', 'B', 'V', 'O', 'L']], ['REVEILLON 2026', ['P', 'Y', 'C', 'B', 'V', 'O', 'L', 'P', 'Y', 'C', 'B', 'V', 'O']]];
   const makeEl = (minS, maxS, allowText) => {
     if (allowText && r() < 0.15) { const [str, keys] = pick(TXT); return pixelText(str, keys, 0.016 + r() * 0.006); }
     const [sh, colors] = pick(SP);
@@ -1466,6 +2445,476 @@ function buildSpam(seed) {
   spamBarG.traverse(o => { if (o.isMesh) o.userData.part = ov12; });
   spamCount.wall = nw; spamCount.bar = nb;
   updateSpamCount();
+}
+// 13 — the bar in action: a bartender taking orders and making drinks, guests ordering, waiting and drinking
+const ov13 = part(OV, 'ov-barlife', '13', 'Quầy bar — mô phỏng hoạt động', `
+  <ul><li>Mô phỏng một lượt phục vụ thật, ~16 giây/lượt: khách đặt ly cạn xuống và giơ tay gọi → bartender đi tới chỗ khách, nhận order → lấy ly → lắc shaker → rót → đẩy ly ra mặt quầy → khách cầm lên uống. Bartender phục vụ lần lượt 4 khách rồi lặp lại.</li>
+  <li>Khách: 3 người ngồi ghế quầy (đang uống, thỉnh thoảng nhấp một ngụm, ly vơi dần), 1 người đứng gọi món, 1 người xếp hàng chờ xem điện thoại, 1 người đứng cầm ly nói chuyện với bạn.</li>
+  <li>Sau quầy: tủ thấp + 2 kệ rượu có đèn hắt. Trên quầy: vòi bia, khay ly úp, xô đá, thớt chanh, hũ tip, bảng menu. 3 đèn thả ngay trên quầy.</li>
+  <li><em>Gợi ý thực tế:</em> chừa lối đi sau quầy ≥ 90cm cho bartender; khu xếp hàng không chắn lối đi của salle; chuẩn bị sẵn đá, ly và chanh cắt trước giờ cao điểm (ngay sau countdown).</li>
+  <li>Ẩn/hiện người bằng nút <b>Người (tỉ lệ)</b>. Bật <b>Tự xoay</b> để xem quanh quầy.</li></ul>`,
+  { anchor: V(IC.x - 1.3, 2.55, IC.z + 1.5), view: V(0.3, 0.5, 1), minDist: 4.2 });
+{
+  const G = ov13.group, TOP = 1.07;
+  const place = (m, pos, rot, cast) => { if (pos) m.position.copy(pos); if (rot) m.rotation.set(...rot); if (cast) m.castShadow = true; return m; };
+  const bp = (a, r, y = 0) => V(IC.x + Math.sin(a) * r, y, IC.z + Math.cos(a) * r);   // polar position around the bar
+  const tangent = a => V(Math.cos(a), 0, -Math.sin(a));
+  const chrome = new THREE.MeshStandardMaterial({ color: '#e6e8ec', metalness: 1, roughness: 0.12 });
+  const glassMat = new THREE.MeshStandardMaterial({ color: '#ffffff', transparent: true, opacity: 0.2, roughness: 0.03, depthWrite: false, side: THREE.DoubleSide });
+  const iceMat = new THREE.MeshStandardMaterial({ color: '#f2fbff', transparent: true, opacity: 0.55, roughness: 0.05 });
+
+  /* --- back bar against the wall behind the bartender (wall from the inner corner towards the stage arm) */
+  {
+    const u1 = V(-S2, 0, -S2), n1 = V(-S2, 0, S2), ry = 3 * Math.PI / 4;
+    const at = (s, n, y) => IC.clone().addScaledVector(u1, s).addScaledVector(n1, n).setY(y);
+    const box = (w, h, d, m, pos) => { const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); b.position.copy(pos); b.rotation.y = ry; b.castShadow = true; b.receiveShadow = true; G.add(b); return b; };
+    box(1.2, 0.9, 0.42, mat('#2b1f17', { roughness: 0.55 }), at(0.75, 0.23, 0.45));
+    box(1.24, 0.04, 0.46, mat('#16161a', { roughness: 0.22 }), at(0.75, 0.23, 0.92));
+    const led = new THREE.MeshStandardMaterial({ color: '#ffd9a8', emissive: '#ffb060', emissiveIntensity: 2.2 });
+    for (const y of [1.35, 1.72]) {
+      box(1.2, 0.03, 0.22, mat('#3a2a20', { roughness: 0.5 }), at(0.75, 0.12, y));
+      box(1.16, 0.012, 0.02, led, at(0.75, 0.2, y - 0.022));
+    }
+    // bottles: one lathe profile, an instanced mesh per glass colour
+    const prof = [[0, 0], [0.034, 0], [0.036, 0.006], [0.036, 0.19], [0.03, 0.215], [0.013, 0.245], [0.012, 0.3], [0.014, 0.306], [0, 0.306]]
+      .map(([x, y]) => new THREE.Vector2(x, y));
+    const bottleGeo = new THREE.LatheGeometry(prof, 16);
+    const cols = ['#c06a1c', '#2f7d3a', '#d8e6ea', '#2c6fd1', '#4a2414', '#e0508a'];
+    const spots = [];
+    [[0.94, 0.33], [1.365, 0.12], [1.735, 0.12]].forEach(([y, n], lv) => {
+      for (let i = 0; i < 13; i++) spots.push({ p: at(0.22 + i * 0.087, n, y), c: (i * 7 + lv * 3) % cols.length, s: 0.85 + ((i * 5 + lv) % 4) * 0.08 });
+    });
+    const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion();
+    cols.forEach((col, ci) => {
+      const list = spots.filter(o => o.c === ci);
+      const im = new THREE.InstancedMesh(bottleGeo, new THREE.MeshStandardMaterial({ color: col, transparent: true, opacity: 0.8, roughness: 0.05, metalness: 0.1 }), list.length);
+      list.forEach((o, i) => im.setMatrixAt(i, m4.compose(o.p, q0, V(1, o.s, 1))));
+      im.castShadow = true; G.add(im);
+    });
+  }
+
+  /* --- drink glass (tumbler) with liquid that can fill and drain */
+  function makeGlass(color) {
+    const g = new THREE.Group();
+    const wall = new THREE.Mesh(new THREE.CylinderGeometry(0.037, 0.031, 0.125, 20, 1, true), glassMat); wall.position.y = 0.0625;
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.031, 0.031, 0.012, 20), glassMat); base.position.y = 0.006;
+    g.add(wall, base);
+    if (!color) return g;
+    const lg = new THREE.CylinderGeometry(0.034, 0.029, 0.1, 20); lg.translate(0, 0.05, 0);
+    const liq = new THREE.Mesh(lg, new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.3, transparent: true, opacity: 0.85, roughness: 0.08 }));
+    liq.position.y = 0.012;
+    const ice = [0, 1, 2].map(i => { const c = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.02), iceMat); c.rotation.set(i, i * 2, i * 0.5); c.position.set(Math.cos(i * 2.1) * 0.012, 0, Math.sin(i * 2.1) * 0.012); return c; });
+    const straw = rod(V(0.012, 0.02, 0), V(0.03, 0.175, 0.008), 0.0035, mat(PAL.P, { roughness: 0.4 }));
+    const lime = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.006, 16), mat('#9be15a', { roughness: 0.6 }));
+    lime.position.set(-0.034, 0.12, 0); lime.rotation.z = 1.25;
+    g.add(liq, straw, lime, ...ice);
+    g.userData.fill = f => {
+      liq.visible = f > 0.02; liq.scale.y = Math.max(0.02, f);
+      ice.forEach(c => { c.visible = f > 0.25; c.position.y = 0.012 + 0.1 * f - 0.01; });
+      straw.visible = lime.visible = f > 0.02;
+    };
+    return g;
+  }
+
+  /* --- counter props */
+  {
+    const put = (o, a, r, y = TOP) => { o.position.copy(bp(a, r, y)); o.rotation.y = a; G.add(o); return o; };
+    // beer tap tower + drip tray
+    const tap = new THREE.Group();
+    tap.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.015, 0.12), mat('#111114', { roughness: 0.3 })), V(0, 0.008, 0)));
+    tap.add(rod(V(0, 0, 0), V(0, 0.42, 0), 0.03, chrome), rod(V(-0.15, 0.42, 0), V(0.15, 0.42, 0), 0.028, chrome));
+    [-0.1, 0, 0.1].forEach((x, i) => {
+      tap.add(rod(V(x, 0.42, 0), V(x, 0.36, -0.05), 0.008, chrome));
+      tap.add(rod(V(x, 0.44, 0), V(x, 0.56, 0), 0.012, mat([PAL.Y, PAL.P, PAL.C][i], { roughness: 0.4 })));
+    });
+    put(tap, -0.66, 1.95);
+    // rack of clean glasses, upside down on a rubber mat
+    const rack = new THREE.Group();
+    rack.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.01, 0.2), mat('#1a1a1a', { roughness: 0.9 })), V(0, 0.005, 0)));
+    for (let i = 0; i < 6; i++) { const gl = makeGlass(null); gl.rotation.x = Math.PI; gl.position.set(-0.09 + (i % 3) * 0.09, 0.135, i < 3 ? -0.045 : 0.045); rack.add(gl); }
+    put(rack, -0.46, 1.9);
+    // ice bucket
+    const bucket = new THREE.Group();
+    bucket.add(place(new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.085, 0.17, 24, 1, true), new THREE.MeshStandardMaterial({ color: '#e6e8ec', metalness: 1, roughness: 0.18, side: THREE.DoubleSide })), V(0, 0.085, 0)));
+    for (let i = 0; i < 14; i++) { const c = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.03, 0.03), iceMat); c.position.set(Math.cos(i * 2.4) * 0.05 * (i % 3) / 2, 0.15 + (i % 2) * 0.012, Math.sin(i * 2.4) * 0.05 * (i % 3) / 2); c.rotation.set(i, i * 0.7, 0); bucket.add(c); }
+    put(bucket, 0.44, 1.88);
+    // cutting board with limes
+    const board = new THREE.Group();
+    board.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.016, 0.15), mat('#b98a5a', { roughness: 0.7 })), V(0, 0.008, 0)));
+    const limeGeo = new THREE.SphereGeometry(0.026, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2);
+    for (let i = 0; i < 4; i++) { const l = new THREE.Mesh(limeGeo, mat('#7ccf3a', { roughness: 0.55 })); l.position.set(-0.07 + i * 0.045, 0.016, (i % 2) * 0.04 - 0.02); board.add(l); }
+    board.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.004, 0.025), chrome), V(0.02, 0.02, 0.05), [0, 0.3, 0]));
+    put(board, 0.25, 1.86);
+    // tip jar
+    const jar = new THREE.Group();
+    jar.add(place(new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.14, 20, 1, true), glassMat), V(0, 0.07, 0)));
+    for (let i = 0; i < 4; i++) jar.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.002, 0.035), mat('#9fd6a0')), V(0, 0.01 + i * 0.012, 0), [0.4 * i, i, 0.3]));
+    const tipTxt = badge('TIP', ['Y', 'Y', 'Y'], 0.006, PAL.N); tipTxt.position.set(0, 0.07, 0.058); jar.add(tipTxt);
+    put(jar, 0.6, 2.2);
+    // A-frame drinks menu facing the guests
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 384;
+    const mtex = new THREE.CanvasTexture(cv); mtex.colorSpace = THREE.SRGBColorSpace; mtex.anisotropy = maxAniso;
+    const drawMenu = () => {
+      const x = cv.getContext('2d');
+      x.fillStyle = '#121216'; x.fillRect(0, 0, 256, 384);
+      x.strokeStyle = PAL.Y; x.lineWidth = 6; x.strokeRect(10, 10, 236, 364);
+      x.textAlign = 'center'; x.fillStyle = PAL.P; x.font = "40px 'Press Start 2P', monospace"; x.fillText('MENU', 128, 72);
+      x.font = "600 24px 'Be Vietnam Pro', sans-serif";
+      [['Neon Sour', PAL.C], ['Pixel Punch', PAL.P], ['Mojito', PAL.L], ['Bia tươi', PAL.Y], ['Nước ngọt', '#ffffff'], ['Mocktail', PAL.I]]
+        .forEach(([t, c], i) => { x.fillStyle = c; x.fillText(t, 128, 130 + i * 42); });
+      mtex.needsUpdate = true;
+    };
+    drawMenu(); document.fonts?.ready.then(drawMenu);
+    const menu = new THREE.Group();
+    for (const sgn of [1, -1]) {
+      const leaf = new THREE.Group(); leaf.position.z = sgn * 0.035; leaf.rotation.x = -sgn * 0.26;
+      leaf.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.25, 0.006), mat('#121216')), V(0, 0.125, 0), null, true));
+      const face = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.24), new THREE.MeshStandardMaterial({ map: mtex, roughness: 0.6 }));
+      face.position.set(0, 0.125, sgn * 0.0035); if (sgn < 0) face.rotation.y = Math.PI;
+      leaf.add(face); menu.add(leaf);
+    }
+    put(menu, 0.95, 2.05);
+  }
+
+  /* --- three pendant lamps over the counter + one warm light */
+  for (const a of [-0.55, 0, 0.55]) {
+    const p = bp(a, 2.05);
+    G.add(rod(p.clone().setY(3), p.clone().setY(2.27), 0.004, mat('#111111')));
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.14, 0.16, 28, 1, true), new THREE.MeshStandardMaterial({ color: '#16161a', metalness: 0.6, roughness: 0.35, side: THREE.DoubleSide }));
+    shade.position.copy(p).setY(2.2); shade.castShadow = true;
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 16, 12), bulbMat); bulb.position.copy(p).setY(2.15);
+    const glow = new THREE.Sprite(glowMat); glow.scale.set(0.35, 0.35, 1); glow.position.copy(bulb.position);
+    G.add(shade, bulb, glow);
+  }
+  const barLight = new THREE.PointLight('#ffb766', 5, 6, 2); barLight.position.copy(bp(0, 1.9, 2.05)); G.add(barLight);
+
+  /* --- people: one bartender + guests. Each has an `act` script driven by the shared service cycle */
+  const people = new THREE.Group(); G.add(people); OV.extraPeople = [people];
+  const CYCLE = 16;
+  const GUESTS = [   // serve order: D (standing, ordering first), then the three seated guests
+    { a: 0.02, r: 2.62, seat: null, h: 1.66, gender: 'f', outfit: ['#ffd34d', '#2c3e6e', '#5a4a46'], drink: '#ff4f8b' },
+    { a: -0.8, r: 2.9, seat: 0.78, h: 1.76, gender: 'm', outfit: ['#3b4a7a', null, '#ffffff'], drink: '#3fa9ff' },
+    { a: -0.3, r: 2.9, seat: 0.78, h: 1.62, gender: 'f', outfit: ['#62e0cf', '#e8e2d6', '#3a3030'], drink: '#ffb02e' },
+    { a: 0.8, r: 2.9, seat: 0.78, h: 1.62, gender: 'f', outfit: ['#b48cff', '#22222a', '#ffffff'], drink: '#7be36f' },
+  ];
+  const cyc = t => {
+    const k = Math.floor(t / CYCLE), u = t - k * CYCLE, g = ((k % 4) + 4) % 4;
+    const prevA = GUESTS[(g + 3) % 4].a, curA = GUESTS[g].a;
+    return { k, u, g, ba: prevA + (curA - prevA) * smooth(u / 1.5) };
+  };
+  const SERVE_AT = 9.8;   // u when the guest picks the new drink up
+  const sipW = (t, i) => { const s = (t + i * 2.3) % 7; return s < 1.6 ? Math.sin(Math.PI * s / 1.6) : 0; };
+  // how full a guest's current drink is: drains over the ~54s until their next order
+  const fillOf = (t, i) => { const kk = i + 4 * Math.floor(((t - SERVE_AT) / CYCLE - i) / 4); const e = t - (kk * CYCLE + SERVE_AT); return Math.max(0.12, 1 - 0.88 * e / (4 * CYCLE - SERVE_AT)); };
+
+  const REL = [1.22, -0.1, 0.25], ON_COUNTER = [0.85, 0.95, 0.9], HOLD = [1.1, 0.5, 1.45], SIP = [0.95, 0.45, 2.3];
+  const RAISE = [-0.75, -0.35, 0, -1.0], REACH = [0.8, 0.95, 0.5];
+
+  // bartender — black staff outfit
+  const bartender = person(1.72);
+  bartender.userData.gender = 'm'; bartender.userData.outfit = ['#1c1c21', null, '#ffffff'];
+  people.add(bartender);
+  const shakeP = u => [0.85 + 0.1 * Math.sin(u * 17), 0.95, 2.05 + 0.15 * Math.sin(u * 17), 0, 0.5];   // shaker held up in front of the chest
+  const BT_R = [[0, () => REL], [1.9, () => REACH], [2.8, shakeP], [6.0, () => [0.55, 1.05, 0.55]], [7.8, () => [0.7, 1.25, 0.15]],
+    [9.4, u => [0.85 + 0.07 * Math.sin(u * 3), 0.95 + 0.15 * Math.cos(u * 3), 0.6]], [15.6, () => REL]];
+  const BT_L = [[0, () => [1.15, 0.4, 1.3]], [1.6, () => REL], [2.8, shakeP], [6.0, () => REL], [9.4, () => ON_COUNTER], [15.6, () => [1.15, 0.4, 1.3]]];
+  bartender.userData.act = (t, nb, P) => {
+    const { u } = cyc(t);
+    P.arm(nb, 'R', track(u, BT_R)); P.arm(nb, 'L', track(u, BT_L));
+    nb('spine').rotation.x = u >= 9.4 && u < 15.6 ? 0.14 : u >= 6 && u < 9.2 ? 0.1 : 0.02;
+    const h = nb('head');
+    if (u > 1.2 && u < 2.2) h.rotation.x = 0.1 + 0.09 * Math.sin(u * 9);                // nods while taking the order
+    else if (u >= 6 && u < 9.2) h.rotation.set(0.3, 0, 0);                              // watches the pour
+    else if (u >= 9.4) h.rotation.set(0.25, 0.15 * Math.sin(u * 0.8), 0);
+  };
+
+  // guests
+  const guestSlots = GUESTS.map((Gs, i) => {
+    const s = person(Gs.h);
+    s.userData.outfit = Gs.outfit; s.userData.gender = Gs.gender; s.userData.seat = Gs.seat;
+    s.position.copy(bp(Gs.a, Gs.r)); s.rotation.y = Gs.a + Math.PI;
+    const hold = t => POSE.mix(HOLD, SIP, sipW(t, i));
+    s.userData.act = (t, nb, P) => {
+      const c = cyc(t), cur = c.g === i, seated = Gs.seat != null;
+      if (seated) { P.sit(nb); nb('spine').rotation.x = 0.07; }
+      let R;
+      if (cur && c.u < SERVE_AT + 0.6) R = track(c.u, [[0, () => hold(t)], [0.001, () => RAISE], [1.9, () => ON_COUNTER], [9.2, () => REACH], [SERVE_AT, () => hold(t)]]);
+      else R = hold(t);
+      P.arm(nb, 'R', R);
+      if (seated || (cur && c.u > 1.9 && c.u < 9.2)) P.arm(nb, 'L', ON_COUNTER);
+      const h = nb('head');
+      if (!cur || c.u >= SERVE_AT) h.rotation.x -= 0.18 * sipW(t, i);                  // tips the head back to sip
+      if (cur && c.u < 2.2) h.rotation.set(-0.08, 0, 0);                                  // looks up at the bartender
+      if (i === 3) h.rotation.y = 0.45 + 0.15 * Math.sin(t * 0.6);                        // chatting with the friend beside her
+    };
+    people.add(s);
+    return s;
+  });
+
+  // a friend (male) standing beside the last seated guest, drink in hand, talking with her
+  const friend = person(1.75);
+  friend.userData.gender = 'm'; friend.userData.outfit = ['#7a3040', null, '#c9b8a8'];
+  friend.position.copy(bp(1.12, 3.0));
+  { const c = bp(0.8, 2.9); friend.rotation.y = Math.atan2(c.x - friend.position.x, c.z - friend.position.z); }
+  friend.userData.act = (t, nb, P) => {
+    P.arm(nb, 'R', POSE.mix(HOLD, SIP, sipW(t, 5)));
+    P.arm(nb, 'L', [0.95 + 0.12 * Math.sin(t * 2.2), 0.6, 1.2 + 0.25 * Math.sin(t * 3.1)]);   // talking with her hand
+    nb('head').rotation.x -= 0.18 * sipW(t, 5);
+  };
+  people.add(friend);
+
+  // next in line, looking at his phone
+  const queue = person(1.72);
+  queue.userData.gender = 'm'; queue.userData.outfit = ['#4f6b45', null, '#ffffff'];
+  queue.position.copy(bp(0.14, 3.45)); queue.rotation.y = 0.14 + Math.PI;
+  queue.userData.act = (t, nb, P) => {
+    P.arm(nb, 'R', [1.2, 0.35, 1.95, 0, 0.55]);
+    P.arm(nb, 'L', [1.2, 0.35, 1.7, 0, 0.6]);
+    const glance = smooth((Math.sin(t * 0.35) - 0.7) / 0.2);                               // looks up at the bar now and then
+    nb('head').rotation.set(0.45 - 0.5 * glance, 0, 0);
+  };
+  people.add(queue);
+
+  /* --- props that move between counter and hands */
+  const glasses = GUESTS.map(Gs => { const g = makeGlass(Gs.drink); G.add(g); return g; });
+  const friendGlass = makeGlass('#ff8a5b'); G.add(friendGlass);
+  const shaker = new THREE.Group();
+  shaker.add(place(new THREE.Mesh(new THREE.CylinderGeometry(0.043, 0.036, 0.15, 24), chrome), V(0, 0.075, 0), null, true));
+  shaker.add(place(new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.043, 0.06, 24), chrome), V(0, 0.18, 0)));
+  G.add(shaker);
+  const streamGeo = new THREE.CylinderGeometry(0.005, 0.004, 1, 8); streamGeo.translate(0, -0.5, 0);
+  const stream = new THREE.Mesh(streamGeo, new THREE.MeshStandardMaterial({ color: '#ffffff', emissive: '#ffffff', emissiveIntensity: 0.3, transparent: true, opacity: 0.8 }));
+  G.add(stream);
+  const rag = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.012, 0.11), mat('#f2f2ee', { roughness: 0.95 }));
+  G.add(rag);
+  const phone = new THREE.Group();
+  phone.add(new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.15, 0.008), mat('#111114', { roughness: 0.3 })));
+  phone.add(place(new THREE.Mesh(new THREE.PlaneGeometry(0.064, 0.138), new THREE.MeshStandardMaterial({ color: '#000', emissive: '#9fc4ff', emissiveIntensity: 0.9 })), V(0, 0, 0.0045)));
+  G.add(phone);
+
+  const _a = V(0, 0, 0), _b = V(0, 0, 0), _q = new THREE.Quaternion(), _up = V(0, 1, 0);
+  const palm = (slot, side) => {
+    const e = state.people && slot.userData.entry;
+    if (!e) return null;
+    const h = e.bone(side === 'R' ? 'rightHand' : 'leftHand');
+    if (!h) return null;
+    h.getWorldPosition(_a);
+    const m = e.bone(side === 'R' ? 'rightMiddleProximal' : 'leftMiddleProximal');
+    if (m) _a.lerp(m.getWorldPosition(_b), 0.55);
+    return G.worldToLocal(_a.clone());
+  };
+  const inHand = (obj, slot, side, tilt = 0, axis = null, drop = 0.06) => {
+    const p = palm(slot, side);
+    if (!p) return false;
+    obj.position.copy(p).y -= drop;
+    obj.quaternion.identity();
+    if (tilt && axis) obj.quaternion.setFromAxisAngle(axis, tilt);
+    return true;
+  };
+
+  anim(t => {
+    const c = cyc(t), u = c.u;
+    // the bartender walks along the bar to whoever is ordering
+    bartender.position.copy(bp(c.ba, 1.25)); bartender.rotation.y = c.ba;
+    const prep = bp(c.ba, 1.88, TOP), rest = bp(c.ba - 0.16, 1.86, TOP);
+
+    // drinks
+    GUESTS.forEach((Gs, i) => {
+      const g = glasses[i], spot = bp(Gs.a, 2.18, TOP), cur = c.g === i;
+      g.quaternion.identity(); g.rotation.y = Gs.a;
+      if (cur && u < 2.2) { g.position.copy(spot); g.userData.fill(0); }                                     // finished, put down
+      else if (cur && u < 7.8) { g.position.copy(prep); g.userData.fill(u < 6 ? 0 : smooth((u - 6) / 1.8)); }  // being made
+      else if (cur && u < 9.2) { g.position.lerpVectors(prep, spot, smooth((u - 7.8) / 1.4)); g.userData.fill(1); } // slid across
+      else if (cur && u < SERVE_AT) { g.position.copy(spot); g.userData.fill(1); }
+      else {
+        g.userData.fill(cur ? 1 : fillOf(t, i));
+        if (!inHand(g, guestSlots[i], 'R', 0.9 * sipW(t, i), tangent(Gs.a))) { g.position.copy(spot); g.quaternion.identity(); }
+      }
+    });
+    friendGlass.userData.fill(0.6);
+    if (!inHand(friendGlass, friend, 'R', 0.9 * sipW(t, 5), V(Math.cos(friend.rotation.y), 0, -Math.sin(friend.rotation.y)).negate())) friendGlass.position.copy(bp(1.0, 2.25, TOP));
+
+    // shaker: carried → set down → shaken in both hands → poured → back on the counter
+    stream.visible = false;
+    shaker.quaternion.identity();
+    const pl = palm(bartender, 'L'), pr = palm(bartender, 'R');
+    if ((u < 1.6 || u >= 15.6) && pl) shaker.position.copy(pl).y -= 0.08;
+    else if (u >= 2.8 && u < 6 && pl && pr) {
+      shaker.position.copy(pl).lerp(pr, 0.5).addScaledVector(V(Math.sin(c.ba), 0, Math.cos(c.ba)), 0.05).y -= 0.09;
+      shaker.quaternion.setFromAxisAngle(tangent(c.ba), 0.25 * Math.sin(u * 17));
+    } else if (u >= 6 && u < 7.8) {
+      _q.setFromAxisAngle(tangent(c.ba), 2.25);
+      shaker.quaternion.copy(_q);
+      const mouth = V(0, 0.21, 0).applyQuaternion(_q);
+      shaker.position.copy(prep).add(V(0, 0.2, 0)).sub(mouth);
+      if (u > 6.1 && u < 7.7) {
+        const from = prep.clone().add(V(0, 0.2, 0)), to = prep.clone().add(V(0, 0.02 + 0.1 * smooth((u - 6) / 1.8), 0));
+        stream.position.copy(from); stream.scale.set(1, from.y - to.y, 1); stream.quaternion.identity();
+        stream.material.color.set(GUESTS[c.g].drink); stream.material.emissive.set(GUESTS[c.g].drink);
+        stream.visible = true;
+      }
+    } else shaker.position.copy(rest);
+
+    // wiping the counter with a rag after serving
+    rag.visible = u >= 9.6 && u < 15.4 && !!pr;
+    if (rag.visible) { rag.position.copy(pr); rag.position.y = TOP + 0.006; rag.rotation.y = c.ba + 0.3 * Math.sin(u * 3); }
+
+    // phone in the queueing guest's hands, screen turned to his face
+    const pp = palm(queue, 'R'), pq = palm(queue, 'L');
+    phone.visible = !!pp;
+    if (pp) {
+      phone.position.copy(pp); if (pq) phone.position.lerp(pq, 0.5);
+      phone.position.y += 0.02;
+      const head = queue.userData.entry.bone('head').getWorldPosition(V(0, 0, 0));
+      phone.lookAt(head);
+    }
+  });
+}
+// 14 — the entrance in use: guests coming in and going out, and a staff member at the letters-to-2027 table
+const ov14 = part(OV, 'ov-entrance-life', '14', 'Lối vào — khách ra vào & viết thư', `
+  <ul><li>Mô phỏng luồng khách: người đến đi từ thềm vào cửa, qua cổng CHECK IN, dừng ở bàn để viết thư gửi tương lai rồi gấp lại bỏ vào hòm thư 2027, sau đó vẫy tay chào bạn bè và hoà vào salle. Người về đi ngược ra cửa, đứng ngoài thềm xem điện thoại một lúc.</li>
+  <li>Đi vào theo làn bên phải, đi ra theo làn bên trái cửa để không va nhau. 5 khách, mỗi người một vòng ~40 giây, lệch nhau nên lúc nào cũng có người ra vào.</li>
+  <li><b>Staff trông bàn viết thư</b> (áo vàng): chào khách khi đến, chỉ chỗ lấy giấy bút, chỉ vào hòm thư khi khách viết xong, lúc rảnh thì nhìn ra cửa đón khách.</li>
+  <li><em>Gợi ý thực tế:</em> chuẩn bị sẵn giấy viết thư + phong bì + bút (5–10 cây), hòm thư có khoá; staff nhắc khách ghi tên + email/số điện thoại ngoài phong bì để năm sau gửi lại.</li>
+  <li>Ẩn/hiện người bằng nút <b>Người (tỉ lệ)</b>.</li></ul>`,
+  { anchor: V(1.6, 2.4, -2.4), view: V(0.55, 0.8, 1), minDist: 6 });
+{
+  const G = ov14.group, PERIOD = 40;
+  // table-local → world for the check-in / letters table (same transform as part 2)
+  const TBL = atR(4.0, 0.7), rot = -3 * Math.PI / 4;
+  const EX = V(Math.cos(rot), 0, -Math.sin(rot)), EZ = V(Math.sin(rot), 0, Math.cos(rot));
+  const tl = (x, z, y = 0) => TBL.clone().addScaledVector(EX, x).addScaledVector(EZ, z).setY(y);
+  const FACE_TABLE = Math.atan2(-EZ.x, -EZ.z);
+  // letter-writing supplies on the table
+  const paperM = mat('#fbfaf6', { roughness: 0.85 });
+  const stack = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.02, 0.297), paperM); stack.position.copy(tl(-0.68, 0.12, 0.77)); stack.rotation.y = rot; G.add(stack);
+  const envs = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.015, 0.12), mat('#ffd3e2', { roughness: 0.8 })); envs.position.copy(tl(-0.05, 0.18, 0.768)); envs.rotation.y = rot; G.add(envs);
+  const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.03, 0.1, 16), mat(PAL.C)); cup.position.copy(tl(-0.68, -0.18, 0.81)); G.add(cup);
+  for (let i = 0; i < 4; i++) G.add(rod(tl(-0.68 + 0.01 * (i - 1.5), -0.18, 0.8), tl(-0.68 + 0.03 * (i - 1.5), -0.18 + 0.01 * i, 0.93), 0.004, mat(['#16161a', PAL.B, PAL.P, '#16161a'][i])));
+  const SLOT = tl(0.45, 0, 1.085);
+
+  // the staff member
+  const staff = person(1.62);
+  staff.userData.gender = 'f'; staff.userData.outfit = [PAL.Y, '#22222a', '#3a3030'];
+  staff.position.copy(tl(-1.15, 0.2)); G.add(staff);
+  { const tg = tl(-0.3, 0.85); staff.rotation.y = Math.atan2(tg.x - staff.position.x, tg.z - staff.position.z); }
+
+  // five guests looping in and out
+  const WRITE = tl(-0.3, 0.72), DROP = tl(0.42, 0.62);
+  const SPOTS = [V(-1.3, 0, -4.5), V(-0.2, 0, -5.05), V(-1.95, 0, -3.95), V(0.55, 0, -4.45), V(-0.9, 0, -5.7)];
+  const GUESTS = [['m', ['#3b4a7a', null, '#ffffff'], 1.75], ['f', ['#ff6b9d', '#2c3e6e', '#5a4a46'], 1.6], ['m', ['#7a3040', null, '#c9b8a8'], 1.72],
+    ['f', ['#b48cff', '#22222a', '#3a3030'], 1.63], ['f', ['#ffffff', '#2c3e6e', '#ffffff'], 1.58]];
+  const REL = [1.22, -0.1, 0.25], PHONE_R = [1.2, 0.35, 1.95, 0, 0.55], PHONE_L = [1.2, 0.35, 1.7, 0, 0.6];
+  const guests = GUESTS.map(([gender, outfit, h], j) => {
+    const sl = person(h);
+    sl.userData.gender = gender; sl.userData.outfit = outfit;
+    const entry = V(0.45 + 0.15 * (j % 2), 0, 0.55), out = V(-0.75 - 0.32 * (j % 3), 0, 0.15 + 0.3 * (j % 2));
+    sl.userData.legs = [   // [start, end, path] on this guest's 40-second loop
+      [0, 4.2, [entry, V(0.3, 0, -1.5), V(0.3, 0, -2.55), V(1.1, 0, -3.35), WRITE]],
+      [8.2, 9.0, [WRITE, DROP]],
+      [10.4, 15.0, [DROP, V(0.6, 0, -3.9), SPOTS[j]]],
+      [23.0, 28.5, [SPOTS[j], V(-0.35, 0, -3.4), V(-0.35, 0, -2.55), V(-0.35, 0, -1.5), out]],
+      [37.0, 40.0, [out, V(0.1, 0, 0.75), entry]],
+    ];
+    sl.userData.walk = { ph: 0, amt: 0 }; sl.userData.off = j * 8;
+    sl.position.copy(entry);
+    G.add(sl);
+    return sl;
+  });
+  OV.extraPeople = [...(OV.extraPeople || []), staff, ...guests];
+  const uOf = (sl, t) => ((t + sl.userData.off) % PERIOD + PERIOD) % PERIOD;
+
+  guests.forEach((sl, j) => {
+    sl.userData.act = (t, nb, P) => {
+      const u = uOf(sl, t), w = sl.userData.walk;
+      if (w.amt > 0.01) {
+        P.walk(nb, w.ph, w.amt);
+        P.arm(nb, 'R', [1.25, 0.3 * Math.sin(w.ph) * w.amt, 0.35]); P.arm(nb, 'L', [1.25, -0.3 * Math.sin(w.ph) * w.amt, 0.35]);
+        return;
+      }
+      if (u >= 4.2 && u < 8.2) {                                                   // writing the letter, leaning over the table
+        nb('spine').rotation.x = 0.32; nb('head').rotation.set(0.5, 0, 0);
+        P.arm(nb, 'R', [0.95 + 0.02 * Math.sin(t * 11), 1.0 + 0.05 * Math.cos(t * 9), 0.95]);
+        P.arm(nb, 'L', [0.95, 0.95, 0.75]);
+      } else if (u >= 9.0 && u < 10.4) {                                           // dropping it into the 2027 box
+        P.arm(nb, 'R', track(u, [[0, () => REL], [9.0, () => [0.7, 1.2, 0.45]], [9.95, () => REL]]));
+        nb('head').rotation.set(0.25, 0, 0);
+      } else if (u >= 15 && u < 23) {                                              // waves to friends, then hangs out
+        if (u < 16.8) P.arm(nb, 'R', [-0.75, -0.35, 0, -1.0 - 0.3 * Math.sin(t * 7)]);
+        nb('head').rotation.y = 0.5 * Math.sin(t * 0.4 + j);
+      } else if (u >= 28.5 && u < 37) {                                            // outside on the porch, checking the phone
+        P.arm(nb, 'R', PHONE_R); P.arm(nb, 'L', PHONE_L);
+        nb('head').rotation.set(0.45, 0, 0);
+      }
+    };
+  });
+
+  // the staff member reacts to whoever is at the table
+  staff.userData.act = (t, nb, P) => {
+    const at = guests.find(g => { const u = uOf(g, t); return u >= 3.2 && u < 10.8; });
+    const u = at ? uOf(at, t) : -1;
+    let R = [1.1, 0.95, 1.7, 0, 0.6], L = [1.1, 0.95, 1.7, 0, 0.6];             // hands together, waiting
+    if (at && u < 4.6) R = [-0.75, -0.35, 0, -1.0 - 0.3 * Math.sin(t * 7)];         // waves hello
+    else if (at && u < 5.8) L = [0.75, 0.95, 0.3];                                   // points at the paper and pens
+    else if (at && u >= 8.4 && u < 9.8) R = [0.65, 1.15, 0.25];                      // points at the mailbox
+    P.arm(nb, 'R', R); P.arm(nb, 'L', L);
+    const h = nb('head');
+    if (at) h.rotation.y = 0.8 * headYaw(staff.position, staff.rotation.y, at.position);
+    else h.rotation.y = 0.8 * headYaw(staff.position, staff.rotation.y, V(0, 0, -1.6)) + 0.15 * Math.sin(t * 0.5);   // watches the door
+    if (at && u >= 9.9 && u < 10.6) h.rotation.x = 0.15 + 0.12 * Math.sin(t * 10);   // nods thanks
+  };
+
+  // props: pen while writing, letter carried to the box and slipped through the slot, phone outside
+  const props = guests.map(() => {
+    const pen = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.004, 0.14, 8), mat('#16161a'));
+    pen.geometry.translate(0, 0.07, 0);
+    const letter = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.004, 0.08), mat('#ffd3e2', { roughness: 0.8 }));
+    const phone = new THREE.Group();
+    phone.add(new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.15, 0.008), mat('#111114')));
+    const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.064, 0.138), new THREE.MeshStandardMaterial({ color: '#000', emissive: '#9fc4ff', emissiveIntensity: 0.9 }));
+    scr.position.z = 0.0045; phone.add(scr);
+    G.add(pen, letter, phone);
+    return { pen, letter, phone };
+  });
+
+  anim((t, dt) => {
+    guests.forEach((sl, j) => {
+      const u = uOf(sl, t), w = sl.userData.walk, legs = sl.userData.legs;
+      let moving = null, face = sl.rotation.y;
+      for (const [a, b, pts] of legs) if (u >= a && u < b) {
+        const k = (u - a) / (b - a), r = along(pts, 0.5 * k + 0.5 * smooth(k));
+        sl.position.copy(r.p); moving = r;
+        w.amt = Math.min(1, (u - a) / 0.3, (b - u) / 0.3); w.ph = (u - a) * Math.PI * 2 * 1.9;
+      }
+      if (moving) face = Math.atan2(moving.dir.x, moving.dir.z);
+      else {
+        w.amt = 0;
+        // standing still: pin to the spot for this phase (also right on page load, before any walk has run)
+        const stand = u < 8.2 ? (u >= 4.2 ? WRITE : legs[0][2][0]) : u < 10.4 ? DROP : u < 23 ? SPOTS[j] : legs[3][2][legs[3][2].length - 1];
+        sl.position.copy(stand);
+        if (u >= 4.2 && u < 10.4) face = FACE_TABLE;
+        else if (u >= 15 && u < 23) face = Math.atan2(IC.x - sl.position.x, IC.z - sl.position.z) + 0.6 * Math.sin(j * 2.3);
+        else if (u >= 28.5 && u < 37) face = 0.3 * (j % 2 ? 1 : -1);
+      }
+      sl.rotation.y = angLerp(sl.rotation.y, face, Math.min(1, dt * 9));
+      const { pen, letter, phone } = props[j];
+      if (!(u >= 4.4 && u < 7.6 && holdProp(pen, sl, 'R', 0.6, 0.02))) pen.visible = false;
+      letter.visible = false;
+      if (u >= 7.6 && u < 9.85) { if (holdProp(letter, sl, 'R', 0, 0.01)) letter.rotation.set(0, sl.rotation.y, 0); }
+      else if (u >= 9.85 && u < 10.2 && state.people) {                              // slides into the slot
+        const k = (u - 9.85) / 0.35;
+        letter.visible = true; letter.position.copy(SLOT).y += 0.06 * (1 - k) - 0.05 * k; letter.rotation.set(Math.PI / 2, rot, 0);
+      }
+      phone.visible = false;
+      if (u >= 28.5 && u < 37) {
+        const pr = palmIn(G, sl, 'R'), pl = palmIn(G, sl, 'L');
+        if (pr) {
+          phone.visible = true; phone.position.copy(pr); if (pl) phone.position.lerp(pl, 0.5); phone.position.y += 0.02;
+          phone.lookAt(sl.userData.entry.bone('head').getWorldPosition(V(0, 0, 0)));
+        }
+      }
+    });
+  });
 }
 buildSpam(spamSeed);
 finalize(OV);
@@ -1549,6 +2998,7 @@ function applyToggles() {
     a.dims.forEach(d => d.visible = state.dims && (state.area !== 'overall' || a.key === 'overall'));
     if (a.peoplePart) a.peoplePart.group.visible = state.people;
     if (a.peopleGroup) a.peopleGroup.visible = state.people;
+    if (a.extraPeople) for (const g of a.extraPeople) g.visible = state.people;
   }
 }
 function showArea(key) {
@@ -1585,15 +3035,16 @@ function setScreen(on, snap = false) {
   if (snap) { revHolder.position.y = on ? 2.66 : 2.0; revHolder.scale.setScalar(on ? 0.75 : 1); }
   st10.group.visible = on;
   $('#bScreen').classList.toggle('on', on);
-  if (revDimLabel) revDimLabel.textContent = on ? '≈1,25m' : '≈1,65m';
+  if (revDimLabel) revDimLabel.textContent = fmtM(on ? revW * 0.75 : revW);
   if (!on && selected === st10) select(null);
 }
 function setParty(on) {
   state.party = on;
-  hemi.intensity = on ? 0.12 : 0.7;
-  sun.intensity = on ? 0.2 : 1.6;
-  scene.environmentIntensity = on ? 0.35 : 0.7;
-  scene.background.set(on ? '#06060c' : '#14172a');
+  hemi.intensity = on ? 0.08 : LIGHT.hemi;
+  sun.intensity = on ? 0.2 : LIGHT.sun;
+  scene.environmentIntensity = on ? 0.3 : LIGHT.env;
+  scene.background = on ? BACKDROP.party : BACKDROP.normal;
+  if (bloom) bloom.strength = on ? 0.75 : BLOOM;
   partyLights.forEach(l => l.intensity = on ? 9 : 0);
   bulbMat.emissiveIntensity = on ? 3 : 1.6;
 }
@@ -1640,9 +3091,32 @@ function camScale() {
   return Math.max(1, want / Math.tan(camera.fov * Math.PI / 360));
 }
 function camFor(c) { return { pos: c.tgt.clone().add(c.pos.clone().sub(c.tgt).multiplyScalar(camScale())), tgt: c.tgt }; }
+/* post-processing (desktop): ambient occlusion grounds objects in corners and on the floor; bloom makes bulbs glow */
+const BLOOM = 0.28;
+let composer = null, bloom = null;
+if (HQ) {
+  composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
+  composer.addPass(new RenderPass(scene, camera));
+  const gtao = new GTAOPass(scene, camera, 1, 1);
+  // AO only from solid surfaces: skip glows, beams, see-through volumes, lines and the (CSS) labels
+  gtao.overrideVisibility = function () {
+    const cache = this._visibilityCache;
+    this.scene.traverse(o => {
+      cache.set(o, o.visible);
+      if (o.isPoints || o.isLine || o.isSprite || (o.material && o.material.transparent)) o.visible = false;
+    });
+  };
+  gtao.updateGtaoMaterial({ radius: 0.3, distanceExponent: 1, thickness: 1, scale: 1 });
+  gtao.blendIntensity = 0.85;
+  composer.addPass(gtao);
+  bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), BLOOM, 0.5, 0.9);
+  composer.addPass(bloom);
+  composer.addPass(new OutputPass());
+}
 function resize() {
   const w = innerWidth, h = innerHeight;
   renderer.setSize(w, h); labelRenderer.setSize(w, h);
+  if (composer) { composer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); composer.setSize(w, h); }
   camera.aspect = w / h;
   camera.fov = isMobile() && w < h ? 60 : 45;
   const sheet = isMobile();
@@ -1673,6 +3147,7 @@ function loop() {
   if (mounted) for (const [, parts] of MOUNTS) for (const p of parts) p.group.position.lerp(ZERO, k);
   for (const s of swayers) if (live(s.area)) s.update(t);
   for (const a of animators) if (live(a.area)) a.fn(t, dt);
+  if (state.people && crowd.update) crowd.update(t);
   if (state.party) {
     const c = area.partyCenter;
     partyLights.forEach((l, i) => l.position.set(c.x + Math.cos(t * 0.7 + i * 2.1) * 2, c.y, c.z + Math.sin(t * 0.7 + i * 2.1) * 1.5));
@@ -1685,7 +3160,7 @@ function loop() {
   }
   if (selected) selBox.setFromObject(selected.group);
   controls.update();
-  renderer.render(scene, camera);
+  if (composer) composer.render(dt); else renderer.render(scene, camera);
   labelRenderer.render(scene, camera);
   requestAnimationFrame(loop);
 }
@@ -1698,6 +3173,7 @@ showArea(params.has('stage') ? 'stage' : params.has('photobooth') ? 'photobooth'
 document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => history.replaceState(null, '', b.dataset.area === 'overall' ? '#' : '#' + b.dataset.area)));
 document.getElementById('loading').remove();
 loop();
+loadAnimePeople();
 </script>
 </body>
 </html>
